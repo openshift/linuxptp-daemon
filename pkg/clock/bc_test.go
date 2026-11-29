@@ -12,8 +12,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// testThreshold is the default LOCKED window / holdover timeout used by BC tests:
-// LOCKED iff -100 < offset < 100.
+// testThreshold is the default LOCKED threshold / holdover timeout used by BC
+// tests: LOCKED iff abs(offset) < 100.
 var testThreshold = event.PtpClockThreshold{
 	MaxOffsetThreshold: 100,
 	MinOffsetThreshold: -100,
@@ -61,6 +61,42 @@ func TestBCClock_AddEvent_StateTransitions(t *testing.T) {
 		assert.Equal(t, event.PTP_FREERUN, cs.State)
 		require.Len(t, rio.messages, 1)
 		assert.Equal(t, ipc.StateFreerun, rio.messages[0].Values.(ipc.StateValue).State)
+	})
+
+	t.Run("negative in-range offset drives NOTSET to LOCKED", func(t *testing.T) {
+		bc, rio := newTestBCClock()
+		cs := bc.AddEvent(offsetEvent(testEns7f0, -50))
+		assert.Equal(t, event.PTP_LOCKED, cs.State)
+		require.Len(t, rio.messages, 1)
+		assert.Equal(t, ipc.StateLocked, rio.messages[0].Values.(ipc.StateValue).State)
+	})
+
+	t.Run("negative out-of-range offset drives LOCKED to FREERUN", func(t *testing.T) {
+		bc, rio := newTestBCClock()
+		bc.syncState = event.PTP_LOCKED
+		cs := bc.AddEvent(offsetEvent(testEns7f0, -500))
+		assert.Equal(t, event.PTP_FREERUN, cs.State)
+		require.Len(t, rio.messages, 1)
+		assert.Equal(t, ipc.StateFreerun, rio.messages[0].Values.(ipc.StateValue).State)
+	})
+
+	t.Run("deprecated minOffsetThreshold is ignored; omitted min does not clip negative offsets", func(t *testing.T) {
+		// Post-deprecation profiles omit minOffsetThreshold, which resolves
+		// to 0. Negative servo offsets must still lock.
+		bc, rio := newTestBCClock()
+		bc.threshold.MinOffsetThreshold = 0
+		cs := bc.AddEvent(offsetEvent(testEns7f0, -10))
+		assert.Equal(t, event.PTP_LOCKED, cs.State)
+		require.Len(t, rio.messages, 1)
+		assert.Equal(t, ipc.StateLocked, rio.messages[0].Values.(ipc.StateValue).State)
+	})
+
+	t.Run("exact threshold boundary abs(offset) == max is out of range", func(t *testing.T) {
+		bc, _ := newTestBCClock()
+		cs := bc.AddEvent(offsetEvent(testEns7f0, 100))
+		assert.Equal(t, event.PTP_FREERUN, cs.State)
+		cs = bc.AddEvent(offsetEvent(testEns7f0, -100))
+		assert.Equal(t, event.PTP_FREERUN, cs.State)
 	})
 
 	t.Run("incoming State field is ignored; offset decides", func(t *testing.T) {
