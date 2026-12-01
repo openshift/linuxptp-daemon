@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/alias"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/event"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/ipc"
 	parserconstants "github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/parser/constants"
@@ -780,14 +781,17 @@ func (c *TBC) freeRunCondition() bool {
 				return true
 			}
 		case event.Ts2PhcProcessName:
+			leadingPHC := alias.GetPhcGroup(c.syncState.LeadingIFace)
 			for _, dd := range d.Details {
-				// ts2phc reports `s0` when leading interface enters holdover. This is a
-				// transient condition that should not drop the clock state to freerun.
-				// Exclude leading interface from ts2phc freerun condition
-				if dd.State == event.PTP_FREERUN && dd.IFace != c.syncState.LeadingIFace {
-					glog.Infof("free-run condition on ts2phc interface %s", dd.IFace)
-					return true
+				if dd.State != event.PTP_FREERUN || dd.IFace == c.syncState.LeadingIFace {
+					continue
 				}
+				// The leading PHC can briefly report s0 under another port's name during holdover.
+				if leadingPHC != "" && alias.GetPhcGroup(dd.IFace) == leadingPHC {
+					continue
+				}
+				glog.Infof("free-run condition on ts2phc interface %s", dd.IFace)
+				return true
 			}
 		}
 	}
