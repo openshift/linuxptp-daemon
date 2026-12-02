@@ -6,6 +6,7 @@ import (
 	"time"
 
 	fbprotocol "github.com/facebook/time/ptp/protocol"
+	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/alias"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/event"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/ipc"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/leap"
@@ -1177,6 +1178,31 @@ func TestUpdateBCState(t *testing.T) {
 		result := bc.AddEvent(makeTBCEvent(event.Ptp4lProcessName, event.PTP_FREERUN, 10, true))
 		assert.Equal(t, event.PTP_HOLDOVER, result.State, "should transition to HOLDOVER")
 		assert.Equal(t, fbprotocol.ClockClass(135), result.ClockClass, "clockClass should be 135 (holdover in-spec)")
+	})
+
+	t.Run("HOLDOVER ignores ts2phc freerun on the leading PHC", func(t *testing.T) {
+		const upstream, follower = "upstream0", "follower0"
+		alias.ClearAliases()
+		t.Cleanup(alias.ClearAliases)
+		alias.AddInterface("/dev/ptp0", testTBCIface)
+		alias.AddInterface("/dev/ptp0", upstream)
+		alias.AddInterface("/dev/ptp1", follower)
+
+		bc, _ := newLockedTBCClock()
+		result := bc.AddEvent(makeTBCEvent(event.DPLL, event.PTP_HOLDOVER, 10, true))
+		require.Equal(t, event.PTP_HOLDOVER, result.State)
+
+		sample := event.Event{
+			Source: event.TS2PHC, IFace: upstream, CfgName: testCfgName,
+			ClockType: event.TBC, Time: time.Now().UnixMilli(),
+			Data: &event.OffsetData{State: event.PTP_FREERUN, Offset: 2},
+		}
+		result = bc.AddEvent(sample)
+		require.Equal(t, event.PTP_HOLDOVER, result.State, "s0 on the shared PHC should not end holdover")
+		assert.Equal(t, testTBCIface, result.LeadingIFace)
+
+		sample.IFace = follower
+		assert.Equal(t, event.PTP_FREERUN, bc.AddEvent(sample).State, "s0 on a separate PHC should end holdover")
 	})
 
 	t.Run("HOLDOVER to LOCKED", func(t *testing.T) {
