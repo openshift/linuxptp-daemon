@@ -10,29 +10,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func stopTGMTestHoldover(t *testing.T, dpll *DpllConfig, events <-chan event.Event) {
-	t.Helper()
+func stopTGMTestHoldover(dpll *DpllConfig) {
 	dpll.Lock()
-	dpll.phaseOffset = 0
-	dpll.phaseStatus, dpll.frequencyStatus = DPLL_LOCKED_HO_ACQ, DPLL_LOCKED_HO_ACQ
-	dpll.stateDecision()
+	dpll.stopHoldover()
 	dpll.Unlock()
-	deadline := time.NewTimer(3 * time.Second)
-	defer deadline.Stop()
-	for {
-		dpll.RLock()
-		active := dpll.onHoldover
-		dpll.RUnlock()
-		if !active {
-			return
-		}
-		select {
-		case <-events:
-		case <-deadline.C:
-			t.Error("holdover worker did not finish cleanup")
-			return
-		}
-	}
+	dpll.workers.Wait()
 }
 
 func TestTGMHoldoverWorkerHandoff(t *testing.T) {
@@ -58,16 +40,13 @@ func TestTGMHoldoverWorkerHandoff(t *testing.T) {
 			dpll.processConfig.EventChannel = events
 			done := make(chan struct{})
 			entered := make(chan struct{})
-			t.Cleanup(func() {
-				stopTGMTestHoldover(t, dpll, events)
-			})
+			t.Cleanup(func() { stopTGMTestHoldover(dpll) })
 			dpll.Lock()
-			dpll.onHoldover = true
 			dpll.inSpec = false
-			dpll.holdoverCloseCh = make(chan bool)
+			stop := dpll.holdoverStop
 			go func() {
 				close(entered)
-				dpll.holdover()
+				dpll.holdover(stop)
 				close(done)
 			}()
 			<-entered
@@ -87,7 +66,7 @@ func TestTGMHoldoverWorkerHandoff(t *testing.T) {
 				t.Fatal("old worker did not finish the recovery handoff")
 			}
 			dpll.RLock()
-			state, active, inSpec := dpll.state, dpll.onHoldover, dpll.inSpec
+			state, active, inSpec := dpll.state, dpll.holdoverStop != nil, dpll.inSpec
 			dpll.RUnlock()
 			require.True(t, inSpec, "recovery must clear the preceding out-of-spec latch")
 			if !renewedLoss {
@@ -108,7 +87,7 @@ func TestTGMHoldoverWorkerHandoff(t *testing.T) {
 			defer deadline.Stop()
 			for {
 				dpll.RLock()
-				state, active = dpll.state, dpll.onHoldover
+				state, active = dpll.state, dpll.holdoverStop != nil
 				dpll.RUnlock()
 				if state == event.PTP_FREERUN && !active {
 					require.Len(t, samples, 1, "terminal estimator sample must not restart the worker")
@@ -116,7 +95,7 @@ func TestTGMHoldoverWorkerHandoff(t *testing.T) {
 					for range 3 {
 						dpll.stateDecision()
 					}
-					state, active, inSpec = dpll.state, dpll.onHoldover, dpll.inSpec
+					state, active, inSpec = dpll.state, dpll.holdoverStop != nil, dpll.inSpec
 					dpll.Unlock()
 					require.Equal(t, event.PTP_FREERUN, state)
 					require.False(t, active)
@@ -134,7 +113,7 @@ func TestTGMHoldoverWorkerHandoff(t *testing.T) {
 }
 
 func TestTGMHoldoverHandoffRetirementGuards(t *testing.T) {
-	for _, reason := range []string{"Stop", "closed channel", "closing", "terminal freerun"} {
+	for _, reason := range []string{"Stop", "closed channel", "terminal freerun"} {
 		t.Run(reason, func(t *testing.T) {
 			var calls atomic.Int32
 			option, err := WithHoldoverModel(holdoverModelFunc(func(time.Duration) (int64, error) {
@@ -143,36 +122,31 @@ func TestTGMHoldoverHandoffRetirementGuards(t *testing.T) {
 			}))
 			require.NoError(t, err)
 			dpll := newEstimatorDPLL(t, event.GM, option)
-			events := make(chan event.Event, 64)
-			dpll.processConfig.EventChannel = events
-			dpll.onHoldover = true
+			stop := dpll.holdoverStop
 			dpll.state = event.PTP_LOCKED
 			dpll.phaseStatus, dpll.frequencyStatus = DPLL_HOLDOVER, DPLL_HOLDOVER
-			dpll.holdoverCloseCh = make(chan bool)
 			dpll.processState = process.Running
 			dpll.stopCh = make(chan struct{})
 			switch reason {
 			case "Stop":
 				require.NoError(t, dpll.Stop())
 			case "closed channel":
-				close(dpll.holdoverCloseCh)
-			case "closing":
-				dpll.closing = true
+				dpll.stopHoldover()
 			case "terminal freerun":
-				dpll.state = event.PTP_FREERUN
-				dpll.inSpec = false
-				dpll.phaseOffset = FaultyPhaseOffset
+				dpll.expireHoldover()
 			}
-			t.Cleanup(func() { stopTGMTestHoldover(t, dpll, events) })
+			t.Cleanup(func() { stopTGMTestHoldover(dpll) })
+			// A ready tick can win the select even after stop is closed.
+			require.True(t, dpll.advanceHoldover(stop, time.Second))
 			done := make(chan struct{})
-			go func() { dpll.holdover(); close(done) }()
+			go func() { dpll.holdover(stop); close(done) }()
 			select {
 			case <-done:
 			case <-time.After(3 * time.Second):
 				t.Fatal("retired worker failed to finish")
 			}
 			dpll.RLock()
-			active, state, inSpec, offset := dpll.onHoldover, dpll.state, dpll.inSpec, dpll.phaseOffset
+			active, state, inSpec, offset := dpll.holdoverStop != nil, dpll.state, dpll.inSpec, dpll.phaseOffset
 			dpll.RUnlock()
 			require.False(t, active, "retirement must not restart an estimator")
 			require.Zero(t, calls.Load())
@@ -200,7 +174,7 @@ func TestTGMHoldoverThresholds(t *testing.T) {
 	} {
 		t.Run(sample.name, func(t *testing.T) {
 			dpll := newEstimatorDPLL(t, event.GM)
-			require.Equal(t, sample.terminal, dpll.advanceHoldover(sample.elapsed))
+			require.Equal(t, sample.terminal, dpll.advanceHoldover(dpll.holdoverStop, sample.elapsed))
 			require.Equal(t, sample.state, dpll.state)
 			require.Equal(t, sample.inSpec, dpll.inSpec)
 			if !sample.terminal {
@@ -217,11 +191,10 @@ func TestTGMHoldoverTimeoutAndRepeatedHardware(t *testing.T) {
 	require.NoError(t, err)
 	dpll := newEstimatorDPLL(t, event.GM, option)
 	dpll.MaxInSpecOffset = 50
-	dpll.onHoldover = true
 	dpll.phaseStatus, dpll.frequencyStatus = DPLL_HOLDOVER, DPLL_HOLDOVER
-	require.False(t, dpll.advanceHoldover(100*time.Second))
+	require.False(t, dpll.advanceHoldover(dpll.holdoverStop, 100*time.Second))
 	require.True(t, dpll.inSpec)
-	require.False(t, dpll.advanceHoldover(101*time.Second))
+	require.False(t, dpll.advanceHoldover(dpll.holdoverStop, 101*time.Second))
 	require.False(t, dpll.inSpec)
 	for range 3 {
 		dpll.phaseOffset = 0
@@ -240,6 +213,7 @@ func TestTGMHoldoverTimeoutAndRepeatedHardware(t *testing.T) {
 func TestTGMHoldoverRequiresAcquisitionAndEnabledTimeout(t *testing.T) {
 	for _, disabled := range []bool{false, true} {
 		dpll := newEstimatorDPLL(t, event.GM)
+		dpll.stopHoldover()
 		dpll.inSpec = disabled
 		dpll.state = event.PTP_FREERUN
 		if disabled {
@@ -248,7 +222,7 @@ func TestTGMHoldoverRequiresAcquisitionAndEnabledTimeout(t *testing.T) {
 		dpll.phaseStatus, dpll.frequencyStatus = DPLL_HOLDOVER, DPLL_HOLDOVER
 		dpll.stateDecision()
 		require.Equal(t, event.PTP_FREERUN, dpll.state)
-		require.False(t, dpll.onHoldover)
+		require.Nil(t, dpll.holdoverStop)
 	}
 }
 
@@ -277,16 +251,13 @@ func TestTGMHoldoverWorkerTimeoutAndRecovery(t *testing.T) {
 	require.NoError(t, err)
 	dpll := newEstimatorDPLL(t, event.GM, option)
 	dpll.LocalHoldoverTimeout = 1
-	dpll.onHoldover = true
-	dpll.holdoverCloseCh = make(chan bool)
+	stop := dpll.holdoverStop
 	events := make(chan event.Event, 64)
 	dpll.processConfig.EventChannel = events
 	done := make(chan struct{})
-	go func() { dpll.holdover(); close(done) }()
+	go func() { dpll.holdover(stop); close(done) }()
 	t.Cleanup(func() {
-		dpll.Lock()
-		dpll.state = event.PTP_LOCKED
-		dpll.Unlock()
+		stopTGMTestHoldover(dpll)
 		select {
 		case <-done:
 		case <-time.After(3 * time.Second):

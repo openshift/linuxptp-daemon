@@ -129,7 +129,6 @@ func main() {
 	}
 
 	stopCh := make(chan struct{})
-	defer close(stopCh)
 
 	ptpConfUpdate, err := daemon.NewLinuxPTPConfUpdate()
 	if err != nil {
@@ -187,7 +186,9 @@ func main() {
 		cp.pmcPollInterval,
 		tracker,
 	)
-	go daemonInstance.Run(context.TODO())
+	daemonDone := make(chan struct{})
+	go func() { defer close(daemonDone); daemonInstance.Run(context.TODO()) }()
+	defer func() { close(stopCh); <-daemonDone }()
 
 	tickerPull := time.NewTicker(time.Second * time.Duration(cp.updateInterval))
 	defer tickerPull.Stop()

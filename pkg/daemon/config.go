@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/alias"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/network"
@@ -36,6 +37,8 @@ var cliArgsSlaveFlagsRegex = regexp.MustCompile(`--(slaveOnly|clientOnly)(\s+1|=
 // and contains linuxPTP conf to be updated. It's rendered
 // and passed to linuxptp instance by daemon.
 type LinuxPTPConfUpdate struct {
+	mu sync.Mutex // config writers, apply and HardwareConfig reconciliation share the desired profiles
+
 	UpdateCh               chan bool
 	NodeProfiles           []ptpv1.PtpProfile
 	appliedNodeProfileJSON []byte
@@ -65,6 +68,8 @@ func (l *LinuxPTPConfUpdate) TriggerRestartForHardwareChange() error {
 // GetCurrentPTPProfiles implements HardwareConfigRestartTrigger interface
 // Returns the names of currently active PTP profiles
 func (l *LinuxPTPConfUpdate) GetCurrentPTPProfiles() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if l.NodeProfiles == nil {
 		return []string{}
 	}
@@ -78,6 +83,16 @@ func (l *LinuxPTPConfUpdate) GetCurrentPTPProfiles() []string {
 
 	glog.Infof("Current active PTP profiles: %v", profileNames)
 	return profileNames
+}
+
+func (l *LinuxPTPConfUpdate) profilesSnapshot() []ptpv1.PtpProfile {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	profiles := make([]ptpv1.PtpProfile, len(l.NodeProfiles))
+	for i := range l.NodeProfiles {
+		l.NodeProfiles[i].DeepCopyInto(&profiles[i])
+	}
+	return profiles
 }
 
 type ptp4lConfOption struct {
@@ -171,11 +186,21 @@ func NewLinuxPTPConfUpdate() (*LinuxPTPConfUpdate, error) {
 // If ptpAuthUpdated is true, the configuration will be reapplied even if the JSON hasn't changed.
 // This is used when security files (sa_file) have been updated and PTP processes need to restart.
 func (l *LinuxPTPConfUpdate) UpdateConfig(nodeProfilesJSON []byte, ptpAuthUpdated bool) error {
+	l.mu.Lock()
+	changed, err := l.setProfiles(nodeProfilesJSON, ptpAuthUpdated)
+	l.mu.Unlock()
+	if changed {
+		l.UpdateCh <- true
+	}
+	return err
+}
+
+func (l *LinuxPTPConfUpdate) setProfiles(nodeProfilesJSON []byte, ptpAuthUpdated bool) (bool, error) {
 	jsonChanged := !bytes.Equal(l.appliedNodeProfileJSON, nodeProfilesJSON)
 
 	if !jsonChanged && !ptpAuthUpdated {
 		glog.Info("UpdateConfig: config unchanged, skipping update")
-		return nil
+		return false, nil
 	}
 
 	if ptpAuthUpdated {
@@ -184,13 +209,9 @@ func (l *LinuxPTPConfUpdate) UpdateConfig(nodeProfilesJSON []byte, ptpAuthUpdate
 
 	if nodeProfiles, ok := tryToLoadConfig(nodeProfilesJSON); ok {
 		glog.Infof("load profiles: %d profiles loaded", len(nodeProfiles))
-		l.appliedNodeProfileJSON = nodeProfilesJSON
+		l.appliedNodeProfileJSON = bytes.Clone(nodeProfilesJSON)
 		l.NodeProfiles = nodeProfiles
-		glog.Info("Sending update signal to daemon via UpdateCh")
-		l.UpdateCh <- true
-		glog.Info("Update signal sent successfully")
-
-		return nil
+		return true, nil
 	}
 
 	if nodeProfiles, ok := tryToLoadOldConfig(nodeProfilesJSON); ok {
@@ -198,18 +219,16 @@ func (l *LinuxPTPConfUpdate) UpdateConfig(nodeProfilesJSON []byte, ptpAuthUpdate
 		// '{"name":null,"interface":null}'
 		if nodeProfiles[0].Name == nil || nodeProfiles[0].Interface == nil {
 			glog.Infof("Skip no profile %+v", nodeProfiles[0])
-			return nil
+			return false, nil
 		}
 
 		glog.Info("load profiles using old method")
-		l.appliedNodeProfileJSON = nodeProfilesJSON
+		l.appliedNodeProfileJSON = bytes.Clone(nodeProfilesJSON)
 		l.NodeProfiles = nodeProfiles
-		l.UpdateCh <- true
-
-		return nil
+		return true, nil
 	}
 
-	return fmt.Errorf("unable to load profile config")
+	return false, fmt.Errorf("unable to load profile config")
 }
 
 // Try to load the multiple policy config

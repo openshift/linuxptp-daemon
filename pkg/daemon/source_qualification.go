@@ -13,25 +13,29 @@ import (
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/hardwareconfig"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/parser"
 	parserconstants "github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/parser/constants"
-	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/process"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/utils"
 	ptpv1 "github.com/k8snetworkplumbingwg/ptp-operator/api/v1"
 )
 
 type sourceQualificationPolicy struct {
-	enabled bool
-	config  utils.QualificationConfig
+	applicable bool // Only the T-BC TR profile owns an upstream qualification policy.
+	config     utils.QualificationConfig
 }
 
 type sourceQualificationRuntime struct {
-	mu           sync.Mutex // teardown waits for an in-flight hardware action
-	closed       bool
-	generation   uint64
-	ctx          context.Context
-	apply        func(bool) error
-	applied      bool
-	appliedKnown bool
+	clockID     string
+	hasHardware bool
+
+	mu         sync.Mutex // scanner and process teardown
+	closed     bool
+	generation uint64
+	ctx        context.Context
 }
+
+const (
+	tbcHoldoverEntryHook = "tbc-ho-entry"
+	tbcHoldoverExitHook  = "tbc-ho-exit"
+)
 
 func (p *ptpProcess) configureSourceQualification(policy sourceQualificationPolicy) error {
 	if len(p.tBCAttributes.trIfaceNames) == 0 {
@@ -44,52 +48,66 @@ func (p *ptpProcess) configureSourceQualification(policy sourceQualificationPoli
 	if p.dn == nil || p.dn.processManager == nil || p.dn.processManager.clockMgr == nil {
 		return fmt.Errorf("source qualification requires a clock manager")
 	}
-	generation, err := p.dn.processManager.clockMgr.ConfigureSourceQualification(p.configName, p.tBCAttributes.trIfaceNames, policy.config)
+	generation, err := p.dn.processManager.clockMgr.ConfigureSourceQualification(p.configName, p.tBCAttributes.trIfaceNames, policy.config, p.applySourceCondition)
 	if err != nil {
 		return err
 	}
-	p.sourceQualification = &sourceQualificationRuntime{
-		generation: generation,
-		apply: func(qualified bool) error {
-			condition := hardwareconfig.ConditionTypeLost
-			if qualified {
-				condition = hardwareconfig.ConditionTypeLocked
-			}
-			if hasHardware {
-				return p.dn.hardwareConfigManager.ApplyConditionForProfile(p.nodeProfile, condition)
-			}
-			hook := "tbc-ho-entry"
-			if qualified {
-				hook = "tbc-ho-exit"
-			}
-			// The legacy manager dispatcher discards hook errors. Source pin
-			// application must retain them so failed actions are retried rather
-			// than recorded as successfully applied. Still invoke every plugin.
-			var failures []error
-			for name, handler := range p.pm.Plugins {
-				if handler.AfterRunPTPCommand != nil {
-					if hookErr := handler.AfterRunPTPCommand(p.pm.Data[name], p.nodeProfile, hook); hookErr != nil {
-						failures = append(failures, fmt.Errorf("plugin %s %s: %w", name, hook, hookErr))
-					}
-				}
-			}
-			return errors.Join(failures...)
-		},
+	clockID := ""
+	if p.nodeProfile != nil {
+		var clockIDErr error
+		clockID, clockIDErr = p.getPTPClockID()
+		if clockIDErr != nil {
+			glog.Error(clockIDErr)
+		}
 	}
+	p.sourceQualification = &sourceQualificationRuntime{
+		generation: generation, clockID: clockID, hasHardware: hasHardware,
+	}
+	th := getPTPThreshold(p.nodeProfile)
 	glog.Infof("Source qualification profile=%s config=%s S3=%t thresholds=%d/%d samples=%d/%d thresholdFallbacks=%t/%t",
 		getProfileName(p.nodeProfile), p.configName, policy.config.UseS3,
 		policy.config.QualifiedThreshold, policy.config.DisqualifiedThreshold,
 		policy.config.QualifiedSamples, policy.config.DisqualifiedSamples,
-		p.nodeProfile.PtpClockThreshold.PtpSourceQualifiedThreshold == nil,
-		p.nodeProfile.PtpClockThreshold.PtpSourceDisqualifiedThreshold == nil)
+		th.PtpSourceQualifiedThreshold == nil,
+		th.PtpSourceDisqualifiedThreshold == nil)
 	return nil
 }
 
-// forwardSourceData forwards fresh parser facts before metrics mutate
-// them. The clock evaluates readiness; the scanner retains hardware application.
+func (p *ptpProcess) applySourceCondition(qualified bool) error {
+	if qualified && !p.profileGeneration.Active() {
+		return nil
+	}
+	if p.sourceQualification.hasHardware {
+		condition := hardwareconfig.ConditionTypeLost
+		if qualified {
+			condition = hardwareconfig.ConditionTypeLocked
+		}
+		return p.dn.hardwareConfigManager.ApplyConditionForProfile(p.nodeProfile, condition)
+	}
+	if p.pm == nil {
+		return nil
+	}
+	hook := tbcHoldoverEntryHook
+	if qualified {
+		hook = tbcHoldoverExitHook
+	}
+	// The legacy dispatcher discards errors; collect them without skipping plugins.
+	var failures []error
+	for name, handler := range p.pm.Plugins {
+		if handler.AfterRunPTPCommand != nil {
+			if err := handler.AfterRunPTPCommand(p.pm.Data[name], p.nodeProfile, hook); err != nil {
+				failures = append(failures, fmt.Errorf("plugin %s %s: %w", name, hook, err))
+			}
+		}
+	}
+	return errors.Join(failures...)
+}
+
+// forwardSourceData forwards fresh parser facts before metrics mutate them. The
+// clock evaluates readiness and applies the corresponding hardware action.
 func (p *ptpProcess) forwardSourceData(metrics *parser.Metrics, portEvent *parser.PTPEvent) {
-	q := p.sourceQualification
-	if q == nil || p.name != event.Ptp4lProcessName {
+	qlf := p.sourceQualification
+	if qlf == nil || p.name != event.Ptp4lProcessName {
 		return
 	}
 	if portEvent != nil && portEvent.Role != parserconstants.PortRoleUnknown {
@@ -107,122 +125,53 @@ func (p *ptpProcess) forwardSourceData(metrics *parser.Metrics, portEvent *parse
 }
 
 func (p *ptpProcess) observeSource(port string, observation *event.PTPSourceObservation) {
-	q := p.sourceQualification
-	q.mu.Lock()
-	observation.Generation = q.generation
-	ctx := q.ctx
-	closed := q.closed
-	q.mu.Unlock()
-	if closed {
+	qlf := p.sourceQualification
+	// Scanner/process-exit forwarding and teardown share the publisher state.
+	qlf.mu.Lock()
+	if qlf.closed || (qlf.ctx != nil && qlf.ctx.Err() != nil) {
+		qlf.mu.Unlock()
 		return
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	observation.Reply = make(chan event.SourceQualification, 1)
+	observation.Generation = qlf.generation
+	observation.ClockID = qlf.clockID
 	ev := event.Event{Source: event.PTP4l, CfgName: p.configName, IFace: port, ClockType: p.clockType, Time: time.Now().UnixMilli(), Data: observation}
-	if observation.PortRole != nil || observation.SourceLost {
-		// These transitions may not repeat. Wait for delivery, but allow daemon
-		// shutdown to release a sender whose consumer has stopped.
-		select {
-		case p.eventCh <- ev:
-		case <-ctx.Done():
-			return
-		}
-	} else {
-		select {
-		case p.eventCh <- ev:
-		case <-ctx.Done():
-			return
-		default:
-			glog.Errorf("source qualification event channel full for %s[%s]; dropping observation", p.name, p.configName)
-			return
-		}
-	}
 	select {
-	case result := <-observation.Reply:
-		if result.SourceType == event.PTP4l {
-			p.applySourceQualification(result)
-		}
-	case <-ctx.Done():
-	}
-}
-
-func (p *ptpProcess) applySourceQualification(result event.SourceQualification) {
-	q := p.sourceQualification
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if q.closed || result.Generation != q.generation {
+	case p.eventCh <- p.profileGeneration.Stamp(ev):
+		qlf.mu.Unlock()
 		return
-	}
-	p.tBCAttributes.activePort = result.IFace // label existing state/averaged-offset events
-	previousState := p.tBCAttributes.lastReportedState
-	if result.Changed {
-		glog.Infof("PTPSourceQualified profile=%s config=%s source=%s port=%s qualified=%t reason=%q samples=%d",
-			getProfileName(p.nodeProfile), p.configName, result.SourceType, result.IFace, result.Qualified, result.Reason, result.Samples)
-	}
-	if result.Qualified {
-		p.tBCAttributes.lastReportedState = event.PTP_LOCKED
-	} else {
-		p.tBCAttributes.lastReportedState = event.PTP_FREERUN
-	}
-	// Source loss is a fact even if a pin update fails. Report it independently
-	// of successful hardware application, without fabricating aggregate lock.
-	if previousState != p.tBCAttributes.lastReportedState {
-		p.sendPtp4lStateEvent()
-	}
-	if q.appliedKnown && q.applied == result.Qualified {
-		return
-	}
-	if err := q.apply(result.Qualified); err != nil {
-		q.appliedKnown = false // failed actions may have partially programmed pins
-		glog.Errorf("PTPSourceQualified hardware apply profile=%s qualified=%t: %v", getProfileName(p.nodeProfile), result.Qualified, err)
-		return
-	}
-	q.applied, q.appliedKnown = result.Qualified, true
-	p.tBCAttributes.lastAppliedState = event.PTP_HOLDOVER
-	if result.Qualified {
-		p.tBCAttributes.lastAppliedState = event.PTP_LOCKED
+	default:
+		qlf.mu.Unlock()
+		glog.Errorf("SOURCE EVENT CHANNEL FULL for %s[%s]: DROPPING event %s", p.name, p.configName, observation)
 	}
 }
 
-func (p *ptpProcess) invalidateSourceQualification() {
-	if p.sourceQualification == nil {
-		return
-	}
-	p.observeSource("", &event.PTPSourceObservation{SourceLost: true})
+func (p *ptpProcess) finishSourceRun() {
+	qlf := p.sourceQualification
+	qlf.mu.Lock()
+	qlf.closed = true
+	generation := qlf.generation
+	qlf.mu.Unlock()
+	p.dn.processManager.clockMgr.EndSourceRun(p.configName, generation, p.profileGeneration)
 }
 
-func (q *sourceQualificationRuntime) close() {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	q.closed = true
+func (qlf *sourceQualificationRuntime) start(ctx context.Context, generation uint64) {
+	qlf.mu.Lock()
+	qlf.generation = generation
+	qlf.ctx = ctx
+	qlf.closed = false
+	qlf.mu.Unlock()
 }
 
-func sourceQualifiedStartCondition(env ptpProcessEnv) process.Condition {
-	var conditions []process.Condition
-	if env.topology != nil && env.topology.isHAProfile(getProfileName(env.nodeProfile)) {
-		for _, cfg := range haPtp4lConfigs(env.topology) {
-			conditions = append(conditions, process.OnSourceQualified{ConfigName: cfg})
-		}
-	}
-	if len(conditions) == 0 {
-		return process.OnSourceQualified{ConfigName: getPtp4lConfig(env.runID)}
-	}
-	return process.Any{Conditions: conditions}
-}
-
-// resolveSourceQualificationPolicy preserves the explicit opt-in boundary. Resolve
-// the migration fallback once, never from the aggregate InSync state at runtime.
+// resolveSourceQualificationPolicy always resolves a policy for a T-BC TR
+// profile: T-BCs are always source-qualification enabled, and omitted source
+// settings fall back to defaults. TT-only and HA system-clock profiles have no
+// TR input; HA is defined only for BC clocks. Resolve threshold fallbacks once,
+// independently of aggregate InSync at runtime.
 func resolveSourceQualificationPolicy(profile *ptpv1.PtpProfile) (sourceQualificationPolicy, error) {
-	if profileClockType(profile) != TBC || profile.PtpClockThreshold == nil {
+	if profileClockType(profile) != TBC || profile.PtpSettings["controllingProfile"] != "" || len(listHAMemberProfiles(profile)) > 0 {
 		return sourceQualificationPolicy{}, nil
 	}
-	th := profile.PtpClockThreshold
-	if th.PtpSourceQualifiedThreshold == nil && th.PtpSourceDisqualifiedThreshold == nil &&
-		th.PtpSourceQualifiedSamples == nil && th.PtpSourceDisqualifiedSamples == nil && !th.PtpSourceUseS3 {
-		return sourceQualificationPolicy{}, nil
-	}
+	th := getPTPThreshold(profile)
 	fallback := th.MaxOffsetThreshold
 	if th.PtpSourceQualifiedThreshold == nil || th.PtpSourceDisqualifiedThreshold == nil {
 		if fallback <= 0 {
@@ -233,7 +182,7 @@ func resolveSourceQualificationPolicy(profile *ptpv1.PtpProfile) (sourceQualific
 		}
 		if value, ok := profile.PtpSettings["inSyncConditionThreshold"]; ok {
 			var err error
-			fallback, err = strconv.ParseInt(value, 0, 64)
+			fallback, err = strconv.ParseInt(value, 10, 64)
 			if err != nil || fallback <= 0 {
 				return sourceQualificationPolicy{}, fmt.Errorf("invalid source qualification fallback inSyncConditionThreshold %q", value)
 			}
@@ -266,5 +215,5 @@ func resolveSourceQualificationPolicy(profile *ptpv1.PtpProfile) (sourceQualific
 	if err := cfg.Validate(); err != nil {
 		return sourceQualificationPolicy{}, fmt.Errorf("invalid source qualification policy: %w", err)
 	}
-	return sourceQualificationPolicy{enabled: true, config: cfg}, nil
+	return sourceQualificationPolicy{applicable: true, config: cfg}, nil
 }

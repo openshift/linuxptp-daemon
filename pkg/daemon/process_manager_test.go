@@ -2,9 +2,11 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/addons/generic"
@@ -12,6 +14,8 @@ import (
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/clockmgr"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/event"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/ipc"
+	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/parser"
+	parserconstants "github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/parser/constants"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/pmc"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/process"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/utils"
@@ -38,6 +42,7 @@ type stubProcess struct {
 	iface     string
 	state     process.State
 	starts    int
+	startErr  error
 	stops     int
 	deps      []process.Process
 	conds     map[process.Action]process.Condition
@@ -55,6 +60,9 @@ func (s *stubProcess) Start(context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.starts++
+	if s.startErr != nil {
+		return s.startErr
+	}
 	s.state = process.Running
 	return nil
 }
@@ -64,6 +72,9 @@ func (s *stubProcess) Stop() error {
 	s.stops++
 	s.state = process.Stopped
 	return nil
+}
+func (s *stubProcess) MarkDead() {
+	process.MarkDead(&s.mu, &s.state)
 }
 func (s *stubProcess) Starts() int {
 	s.mu.RLock()
@@ -116,13 +127,14 @@ func newStubProcess(p process.Process) *stubProcess {
 func stringPtr(s string) *string { return utils.ToPtr(s) }
 
 type ConditionsTester struct {
-	dn     *Daemon
-	pm     *ProcessManager
-	cm     *clockmgr.ClockManager
-	clks   map[string]*clock.Clock
-	ctx    context.Context
-	cancel context.CancelFunc
-	t      *testing.T
+	dn           *Daemon
+	pm           *ProcessManager
+	cm           *clockmgr.ClockManager
+	clks         map[string]*clock.Clock
+	ctx          context.Context
+	cancel       context.CancelFunc
+	t            *testing.T
+	clockBarrier chan struct{}
 }
 
 func NewCondiitonsTester(t *testing.T, clockType event.ClockType, cfgNames ...string) *ConditionsTester {
@@ -145,7 +157,8 @@ func NewCondiitonsTester(t *testing.T, clockType event.ClockType, cfgNames ...st
 			eventsIn:  inbound,
 			eventsOut: handler,
 		},
-		clks: make(map[string]*clock.Clock),
+		clks:         make(map[string]*clock.Clock),
+		clockBarrier: make(chan struct{}, 1),
 	}
 
 	cm := clockmgr.Init("test-node", handler, nil, nil, nil, nil)
@@ -213,13 +226,30 @@ func (c *ConditionsTester) AddProcess(p process.Process) *stubProcess {
 }
 
 func (c *ConditionsTester) StartPM() {
-	c.pm.processOnce.Do(func() {
-		go c.pm.processEvents(c.ctx)
-	})
+	c.pm.startEvents(c.ctx)
 }
 
 func (c *ConditionsTester) StartCM() {
-	go c.cm.ProcessEvents(c.ctx)
+	go func() {
+		for {
+			select {
+			case ev, ok := <-c.pm.eventsOut:
+				if !ok {
+					return
+				}
+				c.cm.ProcessEvent(ev)
+				if ev.Source == event.MONITORING && ev.CfgName == "source-test-barrier" {
+					select {
+					case c.clockBarrier <- struct{}{}:
+					case <-c.ctx.Done():
+						return
+					}
+				}
+			case <-c.ctx.Done():
+				return
+			}
+		}
+	}()
 }
 
 func (c *ConditionsTester) Start() {
@@ -228,7 +258,7 @@ func (c *ConditionsTester) Start() {
 }
 
 func (c *ConditionsTester) StartProcesses() {
-	c.pm.StartProcesses(c.ctx)
+	require.NoError(c.t, c.pm.StartProcesses(c.ctx))
 }
 
 func (c *ConditionsTester) sendEvent(ev event.Event) {
@@ -264,6 +294,39 @@ func (c *ConditionsTester) SendOffset(source event.EventSource, cfgName string, 
 func (c *ConditionsTester) SendOffsetSamples(source event.EventSource, cfgName string, state event.PTPState, offset int64, count int) {
 	for i := 0; i < count; i++ {
 		c.SendOffset(source, cfgName, state, offset)
+	}
+}
+
+// SendSourceSamples supplies raw TR observations, not averaged offset telemetry.
+// Bare process-condition tests install the same default policy as a TR profile.
+func (c *ConditionsTester) SendSourceSamples(cfgName, port string, offset float64, count int) {
+	c.t.Helper()
+	result, exists := c.cm.SourceQualification(cfgName)
+	if !exists {
+		policy, err := resolveSourceQualificationPolicy(&ptpv1.PtpProfile{PtpSettings: map[string]string{clockTypeSetting: TBC}})
+		require.NoError(c.t, err)
+		_, err = c.cm.ConfigureSourceQualification(cfgName, []string{port}, policy.config, nil)
+		require.NoError(c.t, err)
+		result, exists = c.cm.SourceQualification(cfgName)
+		require.True(c.t, exists)
+	}
+	c.sendEvent(event.Event{Source: event.PTP4l, CfgName: cfgName, IFace: port, Data: &event.PTPSourceObservation{
+		Generation: result.Generation, PortRole: utils.ToPtr(parserconstants.PortRoleSlave)}})
+	for i := 0; i < count; i++ {
+		c.sendEvent(event.Event{Source: event.PTP4l, CfgName: cfgName, IFace: port, Data: &event.PTPSourceObservation{
+			Generation: result.Generation, ServoState: "s2", Offset: offset}})
+	}
+	// The test marker crosses both managers after the samples; its notification
+	// means the clock has evaluated them rather than merely received them.
+	select {
+	case c.pm.eventsIn <- event.Event{Source: event.MONITORING, CfgName: "source-test-barrier", Data: &event.PTPSourceObservation{}}:
+	case <-time.After(time.Second):
+		c.t.Fatal("source barrier was not delivered")
+	}
+	select {
+	case <-c.clockBarrier:
+	case <-time.After(time.Second):
+		c.t.Fatal("source observations were not evaluated by the clock")
 	}
 }
 
@@ -376,13 +439,17 @@ func TestApplyNodePtpProfileStartupConditions(t *testing.T) {
 		require.NotNil(t, ts2phc)
 		require.NotNil(t, phc2sys)
 
-		ct.StartProcesses()
-		ct.StartCM()
-		assert.Zero(t, ts2phc.Starts(), "T-GM ts2phc must wait for its constructed process-up condition")
 		gpsd := findStubProcess(processes, event.GpsdProcessName)
 		gpspipe := findStubProcess(processes, event.GpsPipeProcessName)
 		require.NotNil(t, gpsd)
 		require.NotNil(t, gpspipe)
+		// Keep GPSD down until the test releases it; reconciliation can otherwise
+		// see the stub running before the test sends any process-up events.
+		gpsd.conds[process.ActionStart] = process.OnPluginEvent{EventName: "start test GPSD"}
+		ct.StartProcesses()
+		ct.StartCM()
+		assert.Zero(t, ts2phc.Starts(), "T-GM ts2phc must wait for its constructed process-up condition")
+		ct.SendPluginEvent("test", "start test GPSD")
 		ct.SendProcessStatus(event.GPSD, gpsd.ConfigName(), PtpProcessUp)
 		ct.SendProcessStatus(event.GPSPIPE, gpspipe.ConfigName(), PtpProcessUp)
 		assert.Eventually(t, func() bool { return ts2phc.State() == process.Running }, 2*time.Second, 10*time.Millisecond)
@@ -416,7 +483,7 @@ func TestApplyNodePtpProfileStartupConditions(t *testing.T) {
 		}
 
 		assertRejectedStartupOffsets(t, ct, phc2sys, event.PTP4l, ptp4l.ConfigName())
-		ct.SendOffsetSamples(event.PTP4l, ptp4l.ConfigName(), event.PTP_LOCKED, 0, 5)
+		ct.SendSourceSamples(ptp4l.ConfigName(), "ens4f0", 0, 5)
 		assert.Eventually(t, func() bool { return phc2sys.State() == process.Running }, 2*time.Second, 10*time.Millisecond)
 
 		assertRejectedStartupOffsets(t, ct, ts2phc, event.PHC2SYS, ptp4l.ConfigName())
@@ -499,6 +566,8 @@ func TestForwardEvents_ProcessStatusDownDeadRestarts(t *testing.T) {
 
 	ct.SendProcessStatus(event.PTP4l, ptp4lConfig, PtpProcessDown)
 
+	assert.Zero(t, stub.Starts(), "process-down must wait for reconciliation")
+	ct.pm.withActiveGeneration(ct.ctx, func() { ct.pm.reconcileWaiting(ct.ctx, true) })
 	assert.Eventually(t, func() bool { return stub.Starts() == 1 }, 2*time.Second, 10*time.Millisecond)
 	require.Len(t, ct.pm.eventsOut, 1, "process-down event must be forwarded")
 }
@@ -530,6 +599,8 @@ func TestForwardEvents_Phc2sysDownEmitsOSClockFreerun(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("phc2sys down did not emit OS clock FREERUN")
 	}
+	assert.Zero(t, stub.Starts(), "process-down must wait for reconciliation")
+	ct.pm.withActiveGeneration(ct.ctx, func() { ct.pm.reconcileWaiting(ct.ctx, true) })
 	assert.Eventually(t, func() bool { return stub.Starts() == 1 }, time.Second, time.Millisecond)
 }
 
@@ -575,6 +646,8 @@ func TestForwardEvents_ProcessStatusDownRestartsDep(t *testing.T) {
 
 	ct.SendProcessStatus(event.GPSD, testTs2phcConfig, PtpProcessDown)
 
+	assert.Zero(t, dep.Starts(), "process-down must wait for reconciliation")
+	ct.pm.withActiveGeneration(ct.ctx, func() { ct.pm.reconcileWaiting(ct.ctx, true) })
 	assert.Eventually(t, func() bool { return dep.Starts() == 1 }, 2*time.Second, 10*time.Millisecond)
 	assert.Equal(t, 0, parent.starts)
 	require.Len(t, ct.pm.eventsOut, 1, "process-down event must be forwarded")
@@ -589,6 +662,266 @@ func TestStartProcesses_MissingConditionStartsImmediately(t *testing.T) {
 
 	assert.Equal(t, 1, dep.starts)
 	assert.Equal(t, 1, parent.starts)
+}
+
+// TestStartProcessesRejectsStoppedEventLoop also covers an empty initial batch.
+func TestStartProcessesRejectsStoppedEventLoop(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		in := make(chan event.Event)
+		close(in)
+		pm := &ProcessManager{eventsIn: in}
+		pm.startEvents(ctx)
+		<-pm.eventsDone
+		require.ErrorContains(t, pm.StartProcesses(ctx), "process event loop exited")
+	})
+}
+
+func TestStartProcesses_ContinuesAfterStartFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		first := &stubProcess{name: event.Ptp4lProcessName, cfgName: ptp4lConfig, startErr: errors.New("first start failure")}
+		second := &stubProcess{name: event.Ptp4lProcessName, cfgName: testPtp4l1Config, startErr: errors.New("second start failure")}
+		healthy := &stubProcess{name: event.Phc2SysProcessName}
+		delayed := &stubProcess{name: event.Ts2PhcProcessName, conds: map[process.Action]process.Condition{process.ActionStart: process.Never{}}}
+		pm := &ProcessManager{process: []process.Process{first, second, healthy, delayed}}
+
+		require.NoError(t, pm.StartProcesses(ctx))
+		assert.Equal(t, 1, first.Starts())
+		assert.Equal(t, 1, second.Starts())
+		assert.Equal(t, process.Dead, first.State())
+		assert.Equal(t, process.Dead, second.State())
+		assert.Equal(t, 1, healthy.Starts())
+		assert.Zero(t, delayed.Starts())
+	})
+}
+
+type blockedSyncProcess struct {
+	stubProcess
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+// SyncInitialState simulates a hardware read that blocks until the test releases it.
+func (p *blockedSyncProcess) SyncInitialState() {
+	p.once.Do(func() {
+		close(p.entered)
+		<-p.release
+	})
+}
+
+// TestSlowStartupBuffersSourceRoles until the initial batch completes.
+func TestSlowStartupBuffersSourceRoles(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		first := &stubProcess{name: event.Ptp4lProcessName, cfgName: ptp4lConfig}
+		blocker := &blockedSyncProcess{stubProcess: stubProcess{name: event.DpllProcessName},
+			entered: make(chan struct{}), release: make(chan struct{})}
+		finish := sync.OnceFunc(func() { close(blocker.release) })
+		defer finish()
+		in, out := make(chan event.Event, 1000), make(chan event.Event, 1000)
+		pm := &ProcessManager{process: []process.Process{first, blocker}, eventsIn: in, eventsOut: out}
+		p := &ptpProcess{ExecProcess: ExecProcess{name: first.Name(), configName: first.ConfigName(), eventCh: in},
+			sourceQualification: &sourceQualificationRuntime{generation: 1}}
+		started := make(chan error, 1)
+		go func() { started <- pm.StartProcesses(ctx) }()
+		<-blocker.entered
+		require.Equal(t, 1, first.Starts())
+		for range cap(in) - 1 {
+			p.forwardSourceData(&parser.Metrics{Iface: "master", Offset: 5, ServoState: "s2"}, nil)
+		}
+		p.forwardSourceData(nil, &parser.PTPEvent{Iface: "tr0", Role: parserconstants.PortRoleSlave})
+		synctest.Wait()
+		require.Len(t, in, cap(in))
+		require.Empty(t, out, "the new event loop starts after the initial pass")
+		finish()
+		require.NoError(t, <-started)
+		synctest.Wait()
+		require.Len(t, out, cap(in))
+		for range cap(in) - 1 {
+			<-out
+		}
+		require.NotNil(t, (<-out).Data.(*event.PTPSourceObservation).PortRole)
+	})
+}
+
+// TestSlowEventTriggeredStartKeepsForwarding covers starts admitted by a transient event.
+func TestSlowEventTriggeredStartKeepsForwarding(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		blocker := &blockedSyncProcess{stubProcess: stubProcess{name: "waiter", conds: map[process.Action]process.Condition{
+			process.ActionStart: process.OnPluginEvent{EventName: "ready"},
+		}}, entered: make(chan struct{}), release: make(chan struct{})}
+		finish := sync.OnceFunc(func() { close(blocker.release) })
+		defer finish()
+		in, out := make(chan event.Event, 100), make(chan event.Event, 101)
+		pm := &ProcessManager{process: []process.Process{blocker}, eventsIn: in, eventsOut: out}
+		p := &ptpProcess{ExecProcess: ExecProcess{name: event.Ptp4lProcessName, configName: ptp4lConfig, eventCh: in},
+			sourceQualification: &sourceQualificationRuntime{generation: 1}}
+		pm.startEvents(ctx)
+		in <- event.PluginEvent("plugin", "ready")
+		<-out
+		<-blocker.entered
+		for range cap(in) {
+			p.forwardSourceData(&parser.Metrics{Iface: "master", Offset: 5, ServoState: "s2"}, nil)
+			synctest.Wait()
+		}
+		p.forwardSourceData(nil, &parser.PTPEvent{Iface: "tr0", Role: parserconstants.PortRoleSlave})
+		synctest.Wait()
+		require.Len(t, out, cap(in)+1, "an event-driven start must not block the inbox")
+		for range cap(in) {
+			<-out
+		}
+		require.NotNil(t, (<-out).Data.(*event.PTPSourceObservation).PortRole)
+		finish()
+		pm.startWG.Wait()
+	})
+}
+
+// TestEarlyExitDuringStartup waits for the hook and retries on the ticker.
+func TestEarlyExitDuringStartup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		p := &blockedSyncProcess{stubProcess: stubProcess{name: string(event.DPLL), cfgName: ptp4lConfig},
+			entered: make(chan struct{}), release: make(chan struct{})}
+		finish := sync.OnceFunc(func() { close(p.release) })
+		defer finish()
+		in, out := make(chan event.Event, 2), make(chan event.Event, 2)
+		pm := &ProcessManager{process: []process.Process{p}, eventsIn: in, eventsOut: out}
+		started := make(chan error, 1)
+		go func() { started <- pm.StartProcesses(ctx) }()
+		<-p.entered
+		p.mu.Lock()
+		p.state = process.Dead
+		p.mu.Unlock()
+		in <- event.ProcessStatusEvent(event.DPLL, ptp4lConfig, event.TBC, "", PtpProcessDown)
+		in <- event.Event{Source: event.PTP4l, CfgName: ptp4lConfig, Data: &event.OffsetData{Offset: 5}}
+		synctest.Wait()
+		require.Len(t, in, 2, "events wait until the initial pass completes")
+		require.Empty(t, out)
+		require.Equal(t, 1, p.Starts())
+		finish()
+		require.NoError(t, <-started)
+		synctest.Wait()
+		require.Len(t, out, 2, "the buffered events must be forwarded")
+		time.Sleep(waitingProcessReconcileInterval)
+		synctest.Wait()
+		require.Equal(t, 2, p.Starts())
+	})
+}
+
+// The start worker can finish before the child is running.
+func TestFailoverStopsLaunchingChild(t *testing.T) {
+	p := &ptpProcess{ExecProcess: ExecProcess{state: process.Starting}}
+	p.conditions = map[process.Action]process.Condition{process.ActionStop: process.OnPluginEvent{EventName: generic.GnssFailoverEventName}}
+	pm := &ProcessManager{process: []process.Process{p}}
+	pm.evalActions(t.Context(), event.PluginEvent("plugin", generic.GnssFailoverEventName))
+	require.Equal(t, process.Stopping, p.State())
+}
+
+type crashingProcess struct{ stubProcess }
+
+// State simulates the child exiting just after the manager observes it running.
+func (p *crashingProcess) State() process.State {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	state := p.state
+	p.state = process.Dead
+	return state
+}
+
+func TestCrashDuringDecisionDoesNotTriggerRestart(t *testing.T) {
+	for _, input := range []string{"failover", "snapshot"} {
+		t.Run(input, func(t *testing.T) {
+			p := &crashingProcess{stubProcess{state: process.Running, conds: map[process.Action]process.Condition{
+				process.ActionStop:    process.OnPluginEvent{EventName: generic.GnssFailoverEventName},
+				process.ActionRestart: process.Immediate{},
+			}}}
+			pm := &ProcessManager{process: []process.Process{p}}
+			if input == "failover" {
+				pm.evalActions(t.Context(), event.PluginEvent("plugin", generic.GnssFailoverEventName))
+			} else {
+				pm.reconcileWaiting(t.Context(), false)
+			}
+			pm.startWG.Wait()
+			require.Zero(t, p.Starts())
+			if input == "failover" {
+				require.Equal(t, 1, p.Stops())
+			}
+		})
+	}
+}
+
+// TestStopDuringStartup preserves transient stop and restart decisions.
+func TestStopDuringStartup(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		t.Run(strconv.FormatBool(restart), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				p := &blockedSyncProcess{stubProcess: stubProcess{name: "waiter", conds: map[process.Action]process.Condition{
+					process.ActionStart: process.OnPluginEvent{EventName: "start"},
+					process.ActionStop:  process.OnPluginEvent{EventName: "stop"},
+				}}, entered: make(chan struct{}), release: make(chan struct{})}
+				finish := sync.OnceFunc(func() { close(p.release) })
+				defer finish()
+				in, out := make(chan event.Event, 2), make(chan event.Event, 3)
+				pm := &ProcessManager{process: []process.Process{p}, eventsIn: in, eventsOut: out}
+				pm.startEvents(ctx)
+				in <- event.PluginEvent("plugin", "start")
+				<-p.entered
+				in <- event.PluginEvent("plugin", "stop")
+				synctest.Wait()
+				if restart {
+					in <- event.PluginEvent("plugin", "start")
+					synctest.Wait()
+				}
+				require.Zero(t, p.Stops(), "stop waits for the startup hook")
+				finish()
+				pm.startWG.Wait()
+				require.Equal(t, 1, p.Starts())
+				if restart {
+					require.Zero(t, p.Stops(), "a later start cancels the pending stop")
+				} else {
+					require.Equal(t, 1, p.Stops())
+				}
+			})
+		})
+	}
+}
+
+// TestStaleDownBeforeInitialStartDoesNotRetry protects a successful queued start.
+func TestStaleDownBeforeInitialStartDoesNotRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		blocker := &blockedSyncProcess{stubProcess: stubProcess{name: "slow"}, entered: make(chan struct{}), release: make(chan struct{})}
+		finish := sync.OnceFunc(func() { close(blocker.release) })
+		defer finish()
+		p := &stubProcess{name: string(event.DPLL), cfgName: ptp4lConfig}
+		in, out := make(chan event.Event, 1), make(chan event.Event, 1)
+		pm := &ProcessManager{process: []process.Process{blocker, p}, eventsIn: in, eventsOut: out}
+		started := make(chan error, 1)
+		go func() { started <- pm.StartProcesses(ctx) }()
+		<-blocker.entered
+		in <- event.ProcessStatusEvent(event.DPLL, ptp4lConfig, event.TBC, "", PtpProcessDown)
+		synctest.Wait()
+		require.Len(t, in, 1)
+		finish()
+		require.NoError(t, <-started)
+		synctest.Wait()
+		require.Len(t, out, 1)
+		require.Equal(t, 1, p.Starts())
+		time.Sleep(waitingProcessReconcileInterval)
+		synctest.Wait()
+		require.Equal(t, 1, p.Starts(), "a successful start must not inherit an old down event")
+	})
 }
 
 func TestStartProcesses_AlreadyRunningNotRestarted(t *testing.T) {
@@ -820,22 +1153,19 @@ func TestEvalActions_FullFailoverFlow(t *testing.T) {
 			process.ActionStop:  process.OnPluginEvent{EventName: generic.GnssRecoveredEventName},
 		},
 	})
-	ct.pm.process = append(ct.pm.process, chronyd)
 	ct.StartPM()
 
 	// Failover: stop phc2sys + Start chronyd
 	ct.SendPluginEvent(ntpfailover, generic.GnssFailoverEventName)
 	require.Eventually(t, func() bool { return chronyd.Starts() == 1 }, 2*time.Second, time.Millisecond)
-	assert.Equal(t, 1, chronyd.starts, "chronyd should be Startd on failover")
-
-	// Simulate phc2sys being stopped
-	phc2sys.state = process.Stopped
+	assert.Equal(t, 1, chronyd.Starts(), "chronyd should start on failover")
+	require.Equal(t, process.Stopped, phc2sys.State(), "failover must stop phc2sys")
 
 	// Recovery: start phc2sys + Stop chronyd
 	ct.SendPluginEvent(ntpfailover, generic.GnssRecoveredEventName)
 	assert.Eventually(t, func() bool { return phc2sys.Starts() == 1 }, 2*time.Second, 10*time.Millisecond)
 	require.Eventually(t, func() bool { return chronyd.Stops() == 1 }, 2*time.Second, time.Millisecond)
-	assert.Equal(t, 1, chronyd.stops, "chronyd should be Stopped on recovery")
+	assert.Equal(t, 1, chronyd.Stops(), "chronyd should stop on recovery")
 }
 
 func TestForwardEvents_AllStatefulStartsWhenAllConditionsMet(t *testing.T) {
@@ -1008,49 +1338,11 @@ func TestPhc2sysOffsetStartCondition_TBC(t *testing.T) {
 	topology, err := NewProfileTopology([]ptpv1.PtpProfile{profile})
 	require.NoError(t, err)
 	c := phc2sysOffsetStartCondition(ptpProcessEnv{runID: 0, clockType: event.TBC, nodeProfile: &profile, topology: &topology})
-	assert.Equal(t, process.OnStateAndOffsetForCount{
-		ClockID:    "ptp4l.0.config",
-		ConfigName: "ptp4l.0.config",
-		Source:     event.PTP4l,
-		State:      event.PTP_LOCKED,
-		MaxOffset:  1e9,
-		Count:      3,
-	}, c)
-}
-
-func TestPhc2sysOffsetStartCondition_HA(t *testing.T) {
-	master1 := "test-bc-master1"
-	master2 := "test-bc-master2"
-
-	profile1 := ptpv1.PtpProfile{Name: &master1}
-	profile2 := ptpv1.PtpProfile{Name: &master2}
-	haProfile := ptpv1.PtpProfile{
-		Phc2sysConf: utils.ToPtr(" "),
-		Phc2sysOpts: utils.ToPtr(" "),
-		PtpSettings: map[string]string{PTP_HA_IDENTIFIER: master1 + "," + master2,
-			clockTypeSetting: TBC,
-		}}
-
-	topology, err := NewProfileTopology([]ptpv1.PtpProfile{profile1, profile2, haProfile})
-	require.NoError(t, err)
-
-	ct := NewCondiitonsTester(t, event.OC)
-	ct.AddProcess(&ptpProcess{ExecProcess: ExecProcess{name: event.Ptp4lProcessName, configName: "ptp4l.0.config"}, nodeProfile: &profile1})
-	ct.AddProcess(&ptpProcess{ExecProcess: ExecProcess{name: event.Ptp4lProcessName, configName: "ptp4l.1.config"}, nodeProfile: &profile2})
-
-	c := phc2sysOffsetStartCondition(ct.Env(5, &haProfile, event.TBC, &topology))
-	anyCond, ok := c.(process.Any)
-	if !assert.True(t, ok, "HA should wrap per-config conditions in Any") {
-		return
-	}
-	assert.Len(t, anyCond.Conditions, 2)
-	assert.Equal(t, "ptp4l.0.config", anyCond.Conditions[0].(process.OnStateAndOffsetForCount).ConfigName)
-	assert.Equal(t, "ptp4l.1.config", anyCond.Conditions[1].(process.OnStateAndOffsetForCount).ConfigName)
-	assert.Equal(t, event.PTP4l, anyCond.Conditions[0].(process.OnStateAndOffsetForCount).Source)
+	assert.Equal(t, process.OnSourceQualified{ConfigName: "ptp4l.0.config"}, c)
 }
 
 func TestTBC_Ts2phcUnlocksThroughProcessManager(t *testing.T) {
-	ct := NewCondiitonsTester(t, event.OC, ptp4lConfig, "ts2phc.0.config")
+	ct := NewCondiitonsTester(t, event.TBC, ptp4lConfig)
 
 	profileName := "test-tbc"
 	profile := &ptpv1.PtpProfile{
@@ -1082,14 +1374,15 @@ func TestTBC_Ts2phcUnlocksThroughProcessManager(t *testing.T) {
 	ct.SendOffset(event.PTP4l, ptp4lConfig, event.PTP_LOCKED, 2000000000)
 	assert.Equal(t, 0, ts2phcStub.Starts(), "must not start on super-second offset")
 
-	// 3 in-spec samples (need > 3 samples)
-	ct.SendOffsetSamples(event.PTP4l, ptp4lConfig, event.PTP_LOCKED, 10000, 3)
-	assert.Equal(t, 0, ts2phcStub.Starts(), "must not start yet, need > 3 samples in window")
-
-	// 4th in-spec sample -> ts2phc unlocks and starts!
-	ct.SendOffset(event.PTP4l, ptp4lConfig, event.PTP_LOCKED, 10000)
+	// Omitted source settings still require five fresh qualifying samples.
+	ct.SendSourceSamples(ptp4lConfig, testETH0, 10, 4)
+	source, ok := ct.cm.SourceQualification(ptp4lConfig)
+	require.True(t, ok)
+	require.False(t, source.Qualified, "four samples must not qualify the source")
+	assert.Equal(t, 0, ts2phcStub.Starts(), "must wait for the default sample count")
+	ct.SendSourceSamples(ptp4lConfig, testETH0, 10, 1)
 	assert.Eventually(t, func() bool { return ts2phcStub.Starts() == 1 }, 2*time.Second, 10*time.Millisecond,
-		"T-BC ts2phc must unlock and start once ptp4l lock and offset threshold are satisfied")
+		"T-BC ts2phc must start once the default source qualification policy is satisfied")
 
 	assert.Equal(t,
 		[]process.StatsRequest{
@@ -1113,7 +1406,7 @@ func TestTBC_Ts2phcWithPhc2sysUnlocksThroughProcessManager(t *testing.T) {
 		{"configured threshold replaces the one-second check", 1, 1500000000, 2000000000},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			ct := NewCondiitonsTester(t, event.OC, ptp4lConfig, "ts2phc.0.config")
+			ct := NewCondiitonsTester(t, event.TBC, ptp4lConfig)
 			profileName := "test-tbc-phc2sys"
 			profile := &ptpv1.PtpProfile{
 				Name:        &profileName,
@@ -1137,8 +1430,8 @@ func TestTBC_Ts2phcWithPhc2sysUnlocksThroughProcessManager(t *testing.T) {
 			ct.StartCM()
 			assert.Zero(t, ts2phcStub.Starts())
 
-			// The independent ptp4l offset-window condition remains in place.
-			ct.SendOffsetSamples(event.PTP4l, ptp4lConfig, event.PTP_LOCKED, 10000, 5)
+			// Source qualification is independent of the OS-clock filter.
+			ct.SendSourceSamples(ptp4lConfig, testETH0, 10, 5)
 			assert.Zero(t, ts2phcStub.Starts(), "still waiting for phc2sys")
 			ct.SendOffset(event.PHC2SYS, ptp4lConfig, event.PTP_HOLDOVER, tt.offset)
 			assert.Zero(t, ts2phcStub.Starts(), "HOLDOVER is not ready")
@@ -1194,10 +1487,10 @@ func TestUnlock_TBC_Phc2sys(t *testing.T) {
 	ct.SendOffset(event.PTP4l, ptp4lConfig, event.PTP_LOCKED, 2000000000)
 	assert.Equal(t, 0, stub.Starts())
 
-	// 5 in-spec samples (> 3) -> unlocks!
-	ct.SendOffsetSamples(event.PTP4l, ptp4lConfig, event.PTP_LOCKED, 10000, 5)
+	// The default source policy, not averaged offsets, releases startup.
+	ct.SendSourceSamples(ptp4lConfig, testETH0, 10, 5)
 	assert.Eventually(t, func() bool { return stub.Starts() == 1 }, 2*time.Second, 10*time.Millisecond,
-		"T-BC phc2sys must unlock and start once ptp4l lock is confirmed")
+		"T-BC phc2sys must start once source qualification is confirmed")
 }
 
 func TestUnlock_TGM_Phc2sys(t *testing.T) {
@@ -1279,6 +1572,66 @@ func TestUnlock_Failover_Phc2sysAndChronyd(t *testing.T) {
 	assert.NotNil(t, chronydStub.Conditions()[process.ActionStop])
 }
 
+func TestStoppedProcessUsesExplicitRestartCondition(t *testing.T) {
+	p := &stubProcess{state: process.Stopped, conds: map[process.Action]process.Condition{
+		process.ActionStart:   process.OnPluginEvent{EventName: "start"},
+		process.ActionRestart: process.OnPluginEvent{EventName: "restart"},
+	}}
+	pm := &ProcessManager{process: []process.Process{p}}
+	pm.evalActions(t.Context(), event.PluginEvent("plugin", "start"))
+	pm.startWG.Wait()
+	require.Zero(t, p.Starts())
+	pm.evalActions(t.Context(), event.PluginEvent("plugin", "restart"))
+	pm.startWG.Wait()
+	require.Equal(t, 1, p.Starts())
+}
+
+func TestFailoverPhc2sysRecoversAfterCrash(t *testing.T) {
+	ct := NewCondiitonsTester(t, event.GM)
+	name := "failover"
+	profile := &ptpv1.PtpProfile{
+		Name: &name, PtpSettings: map[string]string{clockTypeSetting: TGM},
+		Phc2sysConf: stringPtr("[global]\n"), Phc2sysOpts: stringPtr("-a -r"),
+		Plugins: map[string]*v1.JSON{ntpfailover: {Raw: []byte("true")}},
+	}
+	topology, err := NewProfileTopology([]ptpv1.PtpProfile{*profile})
+	require.NoError(t, err)
+	phc2sys, err := NewPhc2sysProcess(ct.Env(0, profile, event.GM, &topology))
+	require.NoError(t, err)
+
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		p := newStubProcess(phc2sys)
+		in, out := make(chan event.Event, 3), make(chan event.Event, 4)
+		pm := &ProcessManager{process: []process.Process{p}, eventsIn: in, eventsOut: out}
+		require.NoError(t, pm.StartProcesses(ctx))
+		in <- event.PluginEvent(ntpfailover, generic.GnssRecoveredEventName)
+		synctest.Wait()
+		require.Equal(t, 1, p.Starts())
+		p.mu.Lock()
+		p.state = process.Dead
+		p.mu.Unlock()
+		time.Sleep(waitingProcessReconcileInterval)
+		synctest.Wait()
+		require.Equal(t, 2, p.Starts(), "the recovered event is not repeated after a crash")
+
+		p.mu.Lock()
+		p.state = process.Dead
+		p.mu.Unlock()
+		in <- event.PluginEvent(ntpfailover, generic.GnssFailoverEventName)
+		synctest.Wait()
+		require.Equal(t, process.Stopped, p.State())
+		in <- event.PluginEvent("other", "unrelated")
+		time.Sleep(2 * waitingProcessReconcileInterval)
+		synctest.Wait()
+		require.Equal(t, 2, p.Starts(), "failover must keep phc2sys stopped")
+		in <- event.PluginEvent(ntpfailover, generic.GnssRecoveredEventName)
+		synctest.Wait()
+		require.Equal(t, 3, p.Starts())
+	})
+}
+
 func TestReconcileWaiting_StartsWaiterWhenSourceAlreadyUp(t *testing.T) {
 	ct := NewCondiitonsTester(t, event.OC)
 	pmc := &stubProcess{
@@ -1291,7 +1644,7 @@ func TestReconcileWaiting_StartsWaiterWhenSourceAlreadyUp(t *testing.T) {
 	ct.AddProcess(pmc)
 
 	// No up event is ever sent: the waiter missed the transient event.
-	ct.pm.reconcileWaiting(ct.ctx)
+	ct.pm.reconcileForTest(ct.ctx)
 
 	assert.Equal(t, 1, pmc.Starts(), "stranded pmc must be started by reconcile")
 	assert.Equal(t, 0, ptp4l.Starts())
@@ -1308,7 +1661,7 @@ func TestReconcileWaiting_DoesNotStartWhenSourceDown(t *testing.T) {
 	ct.AddProcess(&stubProcess{name: string(event.PTP4l), cfgName: ptp4lConfig, state: process.Dead, deps: []process.Process{pmc}})
 	ct.AddProcess(pmc)
 
-	ct.pm.reconcileWaiting(ct.ctx)
+	ct.pm.reconcileForTest(ct.ctx)
 
 	assert.Equal(t, 0, pmc.Starts())
 }
@@ -1324,7 +1677,7 @@ func TestReconcileWaiting_WrongConfigNotStarted(t *testing.T) {
 	ct.AddProcess(&stubProcess{name: string(event.PTP4l), state: process.Running, deps: []process.Process{pmc}, cfgName: "ptp4l.1.config"})
 	ct.AddProcess(pmc)
 
-	ct.pm.reconcileWaiting(ct.ctx)
+	ct.pm.reconcileForTest(ct.ctx)
 
 	assert.Equal(t, 0, pmc.Starts(), "pmc for ptp4l.0.config must not start while only ptp4l.1.config is up")
 }

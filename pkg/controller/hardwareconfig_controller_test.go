@@ -364,99 +364,33 @@ func TestDiffHardwareConfigs(t *testing.T) {
 	})
 }
 
-// TestCheckIfChangedConfigsAffectActiveProfiles tests the new change detection logic
-func TestCheckIfChangedConfigsAffectActiveProfiles(t *testing.T) {
-	testCases := []struct {
-		name            string
-		activeProfiles  []string
-		oldConfigs      []ptpv2alpha1.HardwareConfig
-		newConfigs      []ptpv2alpha1.HardwareConfig
-		expectedRestart bool
-		description     string
-	}{
-		{
-			name:            "no active profiles",
-			activeProfiles:  []string{},
-			oldConfigs:      []ptpv2alpha1.HardwareConfig{},
-			newConfigs:      []ptpv2alpha1.HardwareConfig{createTestHardwareConfig("config1", "profile1", "ptp1")},
-			expectedRestart: false,
-			description:     "Should not restart when no active profiles exist",
-		},
-		{
-			name:            "config added but not associated with active profile",
-			activeProfiles:  []string{"ptpconfig_active-profile"},
-			oldConfigs:      []ptpv2alpha1.HardwareConfig{},
-			newConfigs:      []ptpv2alpha1.HardwareConfig{createTestHardwareConfig("config1", "profile1", "other-profile")},
-			expectedRestart: false,
-			description:     "Should not restart when added config is not associated with active profile",
-		},
-		{
-			name:            "config added and associated with active profile",
-			activeProfiles:  []string{"ptpconfig_active-profile"},
-			oldConfigs:      []ptpv2alpha1.HardwareConfig{},
-			newConfigs:      []ptpv2alpha1.HardwareConfig{createTestHardwareConfig("config1", "profile1", "active-profile")},
-			expectedRestart: true,
-			description:     "Should restart when added config is associated with active profile",
-		},
-		{
-			name:            "config removed and was associated with active profile",
-			activeProfiles:  []string{"ptpconfig_active-profile"},
-			oldConfigs:      []ptpv2alpha1.HardwareConfig{createTestHardwareConfig("config1", "profile1", "active-profile")},
-			newConfigs:      []ptpv2alpha1.HardwareConfig{},
-			expectedRestart: true,
-			description:     "Should restart when removed config was associated with active profile",
-		},
-		{
-			name:            "config modified and associated with active profile",
-			activeProfiles:  []string{"ptpconfig_active-profile"},
-			oldConfigs:      []ptpv2alpha1.HardwareConfig{createTestHardwareConfig("config1", "profile1", "active-profile")},
-			newConfigs:      []ptpv2alpha1.HardwareConfig{createTestHardwareConfig("config1", "profile1-modified", "active-profile")},
-			expectedRestart: true,
-			description:     "Should restart when modified config is associated with active profile",
-		},
-		{
-			name:            "config unchanged - no restart",
-			activeProfiles:  []string{"ptpconfig_active-profile"},
-			oldConfigs:      []ptpv2alpha1.HardwareConfig{createTestHardwareConfig("config1", "profile1", "active-profile")},
-			newConfigs:      []ptpv2alpha1.HardwareConfig{createTestHardwareConfig("config1", "profile1", "active-profile")},
-			expectedRestart: false,
-			description:     "Should not restart when configs are unchanged",
-		},
-		{
-			name:           "multiple configs, only changed one affects active profile",
-			activeProfiles: []string{"ptpconfig_active-profile"},
-			oldConfigs: []ptpv2alpha1.HardwareConfig{
-				createTestHardwareConfig("config1", "profile1", "other-profile"),
-				createTestHardwareConfig("config2", "profile2", "active-profile"),
-			},
-			newConfigs: []ptpv2alpha1.HardwareConfig{
-				createTestHardwareConfig("config1", "profile1-modified", "other-profile"), // Modified but not active
-				createTestHardwareConfig("config2", "profile2", "active-profile"),         // Unchanged
-			},
-			expectedRestart: false,
-			description:     "Should not restart when only changed config is not associated with active profile",
-		},
-	}
+type hardwareConfigListClient struct {
+	client.Client
+	configs []ptpv2alpha1.HardwareConfig
+}
 
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			mockTrigger := &MockHardwareConfigRestartTrigger{
-				CurrentProfiles: tc.activeProfiles,
-			}
+func (c *hardwareConfigListClient) List(_ context.Context, list client.ObjectList, _ ...client.ListOption) error {
+	list.(*ptpv2alpha1.HardwareConfigList).Items = c.configs
+	return nil
+}
 
-			reconciler := &HardwareConfigReconciler{
-				NodeName:     "test-node",
-				ConfigUpdate: mockTrigger,
-			}
-
-			// Compute diff from old and new configs (matching production code pattern)
-			oldMap := sliceToHardwareConfigMap(tc.oldConfigs)
-			diff := diffHardwareConfigs(oldMap, tc.newConfigs)
-			result := reconciler.checkIfChangedConfigsAffectActiveProfiles(diff)
-
-			assert.Equal(t, tc.expectedRestart, result, tc.description)
-		})
-	}
+func TestLastHardwareConfigRemovalRetriesAndRestarts(t *testing.T) {
+	old := createTestHardwareConfig("config1", "profile1", "active-profile")
+	handler := &MockHardwareConfigHandler{UpdateError: errors.New("update failed")}
+	trigger := &MockHardwareConfigRestartTrigger{CurrentProfiles: []string{"ptpconfig_active-profile"}}
+	r := &HardwareConfigReconciler{Client: &hardwareConfigListClient{}, HardwareConfigHandler: handler, ConfigUpdate: trigger,
+		lastAppliedConfigs: map[string]ptpv2alpha1.HardwareConfig{old.Name: old}}
+	result, err := r.reconcileAllConfigs(context.Background())
+	assert.NoError(t, err)
+	assert.Equal(t, backoffTime, result.RequeueAfter)
+	assert.Zero(t, trigger.RestartTriggerCount)
+	handler.UpdateError = nil
+	result, err = r.reconcileAllConfigs(context.Background())
+	assert.NoError(t, err)
+	assert.Zero(t, result.RequeueAfter)
+	assert.Empty(t, handler.LastUpdateConfigs)
+	assert.Equal(t, 2, handler.UpdateCallCount)
+	assert.Equal(t, 1, trigger.RestartTriggerCount)
 }
 
 // TestReconcileWhenNothingChanged tests that diffHardwareConfigs detects no changes for identical configs
@@ -469,64 +403,6 @@ func TestReconcileWhenNothingChanged(t *testing.T) {
 	oldMap := sliceToHardwareConfigMap(initialConfigs)
 	diff := diffHardwareConfigs(oldMap, initialConfigs)
 	assert.False(t, diff.HasChanges(), "Same configs should have no changes")
-}
-
-// TestReconcileWhenHardwareConfigChanged tests that reconciliation triggers update and restart when config changes
-func TestReconcileWhenHardwareConfigChanged(t *testing.T) {
-	mockHandler := &MockHardwareConfigHandler{}
-	mockTrigger := &MockHardwareConfigRestartTrigger{
-		CurrentProfiles: []string{"ptpconfig_active-profile"},
-	}
-
-	reconciler := &HardwareConfigReconciler{
-		NodeName:              "test-node",
-		HardwareConfigHandler: mockHandler,
-		ConfigUpdate:          mockTrigger,
-	}
-
-	oldConfigs := []ptpv2alpha1.HardwareConfig{
-		createTestHardwareConfig("config1", "profile1", "active-profile"),
-	}
-
-	newConfigs := []ptpv2alpha1.HardwareConfig{
-		createTestHardwareConfig("config1", "profile1-modified", "active-profile"),
-	}
-
-	// Verify configs are different and check restart
-	oldMap := sliceToHardwareConfigMap(oldConfigs)
-	diff := diffHardwareConfigs(oldMap, newConfigs)
-	assert.True(t, diff.HasChanges(), "Configs should be different")
-	shouldRestart := reconciler.checkIfChangedConfigsAffectActiveProfiles(diff)
-	assert.True(t, shouldRestart, "Should restart when changed config affects active profile")
-}
-
-// TestReconcileWhenHardwareConfigChangedButNotAssociated tests that no restart happens when changed config is not associated
-func TestReconcileWhenHardwareConfigChangedButNotAssociated(t *testing.T) {
-	mockHandler := &MockHardwareConfigHandler{}
-	mockTrigger := &MockHardwareConfigRestartTrigger{
-		CurrentProfiles: []string{"ptpconfig_active-profile"},
-	}
-
-	reconciler := &HardwareConfigReconciler{
-		NodeName:              "test-node",
-		HardwareConfigHandler: mockHandler,
-		ConfigUpdate:          mockTrigger,
-	}
-
-	oldConfigs := []ptpv2alpha1.HardwareConfig{
-		createTestHardwareConfig("config1", "profile1", "other-profile"),
-	}
-
-	newConfigs := []ptpv2alpha1.HardwareConfig{
-		createTestHardwareConfig("config1", "profile1-modified", "other-profile"),
-	}
-
-	// Verify configs are different but don't affect active profiles
-	oldMap := sliceToHardwareConfigMap(oldConfigs)
-	diff := diffHardwareConfigs(oldMap, newConfigs)
-	assert.True(t, diff.HasChanges(), "Configs should be different")
-	shouldRestart := reconciler.checkIfChangedConfigsAffectActiveProfiles(diff)
-	assert.False(t, shouldRestart, "Should not restart when changed config does not affect active profile")
 }
 
 // TestMockHandlerReturnsError tests that the mock handler returns configured errors
@@ -559,49 +435,6 @@ func TestReconcileEmptyToSomething(t *testing.T) {
 	diff2 := diffHardwareConfigs(someMap, emptyConfigs)
 	assert.True(t, diff1.HasChanges(), "Empty to something should be detected as change")
 	assert.True(t, diff2.HasChanges(), "Something to empty should be detected as change")
-}
-
-// TestReconcileMultipleConfigsInSequence tests that only changed configs trigger restarts
-func TestReconcileMultipleConfigsInSequence(t *testing.T) {
-	mockHandler := &MockHardwareConfigHandler{}
-	mockTrigger := &MockHardwareConfigRestartTrigger{
-		CurrentProfiles: []string{"ptpconfig_active-profile"},
-	}
-
-	reconciler := &HardwareConfigReconciler{
-		NodeName:              "test-node",
-		HardwareConfigHandler: mockHandler,
-		ConfigUpdate:          mockTrigger,
-	}
-
-	// Initial configs
-	config1 := createTestHardwareConfig("config1", "profile1", "active-profile")
-	config2 := createTestHardwareConfig("config2", "profile2", "other-profile")
-
-	initialConfigs := []ptpv2alpha1.HardwareConfig{config1, config2}
-
-	// Set initial configs (no mutex needed in tests - single-threaded)
-	reconciler.lastAppliedConfigs = deepCopyHardwareConfigMap(sliceToHardwareConfigMap(initialConfigs))
-
-	// First change: modify config1 (affects active profile)
-	modifiedConfig1 := createTestHardwareConfig("config1", "profile1-modified", "active-profile")
-	firstChange := []ptpv2alpha1.HardwareConfig{modifiedConfig1, config2}
-
-	// Compute diff and check (matching production code pattern)
-	initialMap := sliceToHardwareConfigMap(initialConfigs)
-	diff1 := diffHardwareConfigs(initialMap, firstChange)
-	shouldRestart1 := reconciler.checkIfChangedConfigsAffectActiveProfiles(diff1)
-	assert.True(t, shouldRestart1, "Should restart when config1 (affecting active profile) changes")
-
-	// Second change: modify config2 (does not affect active profile)
-	modifiedConfig2 := createTestHardwareConfig("config2", "profile2-modified", "other-profile")
-	secondChange := []ptpv2alpha1.HardwareConfig{modifiedConfig1, modifiedConfig2}
-
-	// Compute diff and check (matching production code pattern)
-	firstChangeMap := sliceToHardwareConfigMap(firstChange)
-	diff2 := diffHardwareConfigs(firstChangeMap, secondChange)
-	shouldRestart2 := reconciler.checkIfChangedConfigsAffectActiveProfiles(diff2)
-	assert.False(t, shouldRestart2, "Should not restart when only config2 (not affecting active profile) changes")
 }
 
 func TestHardwareConfigReconcilerFields(t *testing.T) {

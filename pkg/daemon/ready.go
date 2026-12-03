@@ -25,6 +25,10 @@ func (rt *ReadyTracker) Ready() (bool, string) {
 	rt.mutex.Lock()
 	defer rt.mutex.Unlock()
 
+	if pm := rt.processManager; pm != nil && pm.clockMgr != nil && pm.clockMgr.IsApplying() {
+		return false, "Config not applied"
+	}
+
 	if !rt.config {
 		return false, "Config not applied"
 	}
@@ -41,11 +45,13 @@ func (rt *ReadyTracker) Ready() (bool, string) {
 		if !ok {
 			continue
 		}
-		if pendingDelayedStartPTP(proc) {
+		state := proc.State()
+		_, immediate := process.GetCondition(proc, process.ActionStart, process.Immediate{}).(process.Immediate)
+		if !immediate && state != process.Dead {
 			continue
 		}
 		activeCount++
-		if proc.State() == process.Stopping || proc.State() == process.Stopped {
+		if state == process.Stopping || state == process.Stopped || state == process.Dead {
 			if notRunning.Len() > 0 {
 				notRunning.WriteString(", ")
 			}
@@ -71,16 +77,6 @@ func (rt *ReadyTracker) Ready() (bool, string) {
 	}
 
 	return true, ""
-}
-
-// pendingDelayedStart checks if a process has a delayed start condition
-// by type-asserting to process.Immediate.
-func pendingDelayedStartPTP(p *ptpProcess) bool {
-	if p == nil {
-		return true // Skip nil
-	}
-	// Reuse the shared pendingDelayedStart logic from process_manager
-	return pendingDelayedStart(p)
 }
 
 func (rt *ReadyTracker) setConfig(v bool) {
