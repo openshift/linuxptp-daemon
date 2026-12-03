@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/clockmgr"
@@ -16,8 +17,10 @@ import (
 	ptpclient "github.com/k8snetworkplumbingwg/ptp-operator/pkg/client/clientset/versioned"
 	ptpscheme "github.com/k8snetworkplumbingwg/ptp-operator/pkg/client/clientset/versioned/scheme"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/rest"
+	restfake "k8s.io/client-go/rest/fake"
 )
 
 const testNodeName = "test-node"
@@ -188,6 +191,7 @@ func Test_runSyncStatusUpdate_skipsWhileApplying(t *testing.T) {
 	mgr := clockmgr.Init("test-node", make(chan event.Event, 1), nil, nil, nil, nil)
 	mgr.SetApplying(true)
 	dn := &Daemon{
+		ctx:       t.Context(),
 		nodeName:  testNodeName,
 		ptpClient: newTestPTPClient(t, fake),
 		processManager: &ProcessManager{
@@ -206,6 +210,37 @@ func Test_runSyncStatusUpdate_skipsWhileApplying(t *testing.T) {
 	dn.doSyncStatusUpdate(true)
 	assert.Equal(t, 1, fake.putCount)
 	assert.NotNil(t, fake.updated())
+}
+
+func Test_runSyncStatusUpdate_sharedDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		deadline := time.Now().Add(5 * time.Second)
+		api := &nodePtpDeviceFake{
+			device:      newTestNodePtpDevice(nil, nil),
+			putStatuses: []int{http.StatusConflict},
+		}
+		client := ptpclient.New(&restfake.RESTClient{
+			GroupVersion:         ptpv1.SchemeGroupVersion,
+			NegotiatedSerializer: ptpscheme.Codecs.WithoutConversion(),
+			Client: restfake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+				got, ok := req.Context().Deadline()
+				require.True(t, ok, "%s must have a deadline", req.Method)
+				require.Equal(t, deadline, got, "all attempts must share the same deadline")
+				if req.Method == http.MethodPut && api.putCount == 1 {
+					<-req.Context().Done() // The retry never responds.
+					return nil, req.Context().Err()
+				}
+				time.Sleep(time.Second)
+				response := httptest.NewRecorder()
+				api.ServeHTTP(response, req)
+				return response.Result(), nil
+			}),
+		})
+		dn := &Daemon{ctx: t.Context(), nodeName: testNodeName, ptpClient: client, processManager: &ProcessManager{}}
+		dn.runSyncStatusUpdate()
+		require.Equal(t, 1, api.putCount, "the conflict must trigger a retry")
+		require.Equal(t, deadline, time.Now())
+	})
 }
 
 func Test_runSyncStatusUpdate(t *testing.T) {
@@ -240,6 +275,7 @@ func Test_runSyncStatusUpdate(t *testing.T) {
 			{Type: conditionReady, Status: metav1.ConditionFalse, Reason: reasonNoProfile},
 		})}
 		dn := &Daemon{
+			ctx:       t.Context(),
 			nodeName:  testNodeName,
 			ptpClient: newTestPTPClient(t, fake),
 			processManager: &ProcessManager{
@@ -275,6 +311,7 @@ func Test_runSyncStatusUpdate(t *testing.T) {
 	t.Run("Ready False when no profile is applied", func(t *testing.T) {
 		fake := &nodePtpDeviceFake{device: newTestNodePtpDevice(nil, nil)}
 		dn := &Daemon{
+			ctx:       t.Context(),
 			nodeName:  testNodeName,
 			ptpClient: newTestPTPClient(t, fake),
 			processManager: &ProcessManager{
@@ -298,6 +335,7 @@ func Test_runSyncStatusUpdate(t *testing.T) {
 	t.Run("Ready False ProcessesDown when profile exists but processes are stopped", func(t *testing.T) {
 		fake := &nodePtpDeviceFake{device: newTestNodePtpDevice(nil, nil)}
 		dn := &Daemon{
+			ctx:       t.Context(),
 			nodeName:  testNodeName,
 			ptpClient: newTestPTPClient(t, fake),
 			processManager: &ProcessManager{
@@ -322,6 +360,7 @@ func Test_runSyncStatusUpdate(t *testing.T) {
 	t.Run("returns on Get failure without updating", func(t *testing.T) {
 		fake := &nodePtpDeviceFake{getStatus: http.StatusNotFound}
 		dn := &Daemon{
+			ctx:            t.Context(),
 			nodeName:       testNodeName,
 			ptpClient:      newTestPTPClient(t, fake),
 			processManager: &ProcessManager{},
@@ -338,6 +377,7 @@ func Test_runSyncStatusUpdate(t *testing.T) {
 			putStatuses: []int{http.StatusConflict},
 		}
 		dn := &Daemon{
+			ctx:       t.Context(),
 			nodeName:  testNodeName,
 			ptpClient: newTestPTPClient(t, fake),
 			processManager: &ProcessManager{
@@ -356,6 +396,7 @@ func Test_runSyncStatusUpdate(t *testing.T) {
 			putStatuses: []int{http.StatusConflict, http.StatusConflict, http.StatusConflict},
 		}
 		dn := &Daemon{
+			ctx:            t.Context(),
 			nodeName:       testNodeName,
 			ptpClient:      newTestPTPClient(t, fake),
 			processManager: &ProcessManager{},
@@ -372,6 +413,7 @@ func Test_runSyncStatusUpdate(t *testing.T) {
 			putStatuses: []int{http.StatusInternalServerError},
 		}
 		dn := &Daemon{
+			ctx:            t.Context(),
 			nodeName:       testNodeName,
 			ptpClient:      newTestPTPClient(t, fake),
 			processManager: &ProcessManager{},

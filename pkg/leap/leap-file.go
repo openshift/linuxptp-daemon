@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/golang/glog"
+	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/event"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/pmc"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/ublox"
 	v1 "k8s.io/api/core/v1"
@@ -35,12 +36,21 @@ const (
 	pmcWindowEndSeconds    = 60
 )
 
+// TimeLsIndication retains the profile generation that owned the GPSD receiver.
+type TimeLsIndication struct {
+	ublox.TimeLs
+	ProfileGenerationID uint64
+}
+
 type LeapManager struct {
 	mu        sync.RWMutex
 	runOnce   sync.Once
 	closeOnce sync.Once
 	// Ublox GNSS leap time indications channel
-	UbloxLsInd chan ublox.TimeLs
+	UbloxLsInd        chan TimeLsIndication
+	generationMu      sync.Mutex // the leap loop and profile retirement share GNSS and PMC admission
+	profileGeneration *event.ProfileGeneration
+	retired           bool
 	// Close channel
 	Close chan bool
 	// ts2phc path of leap-seconds.list file
@@ -91,7 +101,7 @@ func New(kubeclient kubernetes.Interface, namespace string) (*LeapManager, error
 	defer lock.Unlock()
 	if leapMgr == nil {
 		lm := &LeapManager{
-			UbloxLsInd:         make(chan ublox.TimeLs, 2),
+			UbloxLsInd:         make(chan TimeLsIndication, 2),
 			Close:              make(chan bool),
 			client:             kubeclient,
 			namespace:          namespace,
@@ -174,6 +184,23 @@ func (l *LeapManager) SetPtp4lConfigPath(path string) {
 	defer l.mu.Unlock()
 	glog.Info("set Leap manager ptp4l config file name to ", path)
 	l.ptp4lConfigPath = path
+}
+
+// RetireProfileGeneration waits for admitted leap work without stopping the node-wide loop.
+func (l *LeapManager) RetireProfileGeneration() {
+	l.generationMu.Lock()
+	defer l.generationMu.Unlock()
+	l.retired = true
+	l.SetPtp4lConfigPath("")
+	l.pmcLeapSent = false
+	l.SetAllowedLeapSources(map[uint8]bool{ublox.LeapSourceGPS: true})
+}
+
+// SetProfileGeneration admits the installed profile's GNSS indications and PMC work.
+func (l *LeapManager) SetProfileGeneration(generation *event.ProfileGeneration) {
+	l.generationMu.Lock()
+	defer l.generationMu.Unlock()
+	l.profileGeneration, l.retired = generation, false
 }
 
 // SetAllowedLeapSources configures which GNSS leap second sources
@@ -290,7 +317,11 @@ func (l *LeapManager) run() {
 	for {
 		select {
 		case v := <-l.UbloxLsInd:
-			l.handleLeapIndication(&v)
+			l.generationMu.Lock()
+			if !l.retired && l.profileGeneration.Accepts(v.ProfileGenerationID) {
+				l.handleLeapIndication(&v.TimeLs)
+			}
+			l.generationMu.Unlock()
 		case <-l.Close:
 			return
 		case <-ticker.C:
@@ -303,12 +334,17 @@ func (l *LeapManager) maintain() {
 	if l.retryUpdate {
 		l.updateLeapConfigmap()
 	}
+	l.generationMu.Lock()
+	defer l.generationMu.Unlock()
+	if l.retired || !l.profileGeneration.Active() {
+		return
+	}
 	l.mu.RLock()
 	inWindow := l.isLeapInWindow(time.Now().UTC(), -pmcWindowStartHours*time.Hour, -pmcWindowEndSeconds*time.Second)
 	configPath := l.ptp4lConfigPath
 	leapSec := l.leapFile.LeapEvents[len(l.leapFile.LeapEvents)-1].LeapSec
 	l.mu.RUnlock()
-	if inWindow {
+	if inWindow && configPath != "" {
 		if !l.pmcLeapSent {
 			g, err := pmc.RunPMCExpGetGMSettings(configPath)
 			if err != nil {

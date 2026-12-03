@@ -46,6 +46,11 @@ func TestLinkSnapshotOnStatusRequest(t *testing.T) {
 	require.NoError(t, err)
 
 	scanner := bufio.NewScanner(remote)
+	remote.SetReadDeadline(time.Now().Add(5 * time.Second))
+	require.True(t, scanner.Scan())
+	var marker Message
+	require.NoError(t, json.Unmarshal(scanner.Bytes(), &marker))
+	require.Equal(t, TypeCacheClear, marker.Type, "a reconnect must discard old profiles before receiving the snapshot")
 	received := map[string]Message{}
 	for len(received) < 2 {
 		remote.SetReadDeadline(time.Now().Add(5 * time.Second))

@@ -41,7 +41,7 @@ func Test_updateLeapFile(t *testing.T) {
 	leapSec := 38
 	leapData := readTestData(t)
 	lm := &LeapManager{
-		UbloxLsInd: make(chan ublox.TimeLs),
+		UbloxLsInd: make(chan TimeLsIndication),
 		Close:      make(chan bool),
 		leapFile:   *leapData,
 	}
@@ -55,7 +55,7 @@ func Test_updateLeapFile(t *testing.T) {
 func Test_RenderLeapFile(t *testing.T) {
 	leapData := readTestData(t)
 	lm := &LeapManager{
-		UbloxLsInd: make(chan ublox.TimeLs),
+		UbloxLsInd: make(chan TimeLsIndication),
 		Close:      make(chan bool),
 		leapFile:   *leapData,
 	}
@@ -71,7 +71,7 @@ func Test_RenderLeapFile(t *testing.T) {
 func Test_processLeapIndication_FutureLeapZero(t *testing.T) {
 	leapData := readTestData(t)
 	lm := &LeapManager{
-		UbloxLsInd:         make(chan ublox.TimeLs),
+		UbloxLsInd:         make(chan TimeLsIndication),
 		Close:              make(chan bool),
 		leapFile:           *leapData,
 		allowedLeapSources: map[uint8]bool{ublox.LeapSourceGPS: true},
@@ -95,7 +95,7 @@ func Test_processLeapIndication_FutureLeapZero(t *testing.T) {
 func Test_processLeapIndication_FutureLeapNotZero(t *testing.T) {
 	leapData := readTestData(t)
 	lm := &LeapManager{
-		UbloxLsInd:         make(chan ublox.TimeLs),
+		UbloxLsInd:         make(chan TimeLsIndication),
 		Close:              make(chan bool),
 		leapFile:           *leapData,
 		allowedLeapSources: map[uint8]bool{ublox.LeapSourceGPS: true},
@@ -125,7 +125,7 @@ func Test_processLeapIndication_FutureLeapNotZero(t *testing.T) {
 func Test_processLeapIndication_MissedLeapZero(t *testing.T) {
 	leapData := readTestData(t)
 	lm := &LeapManager{
-		UbloxLsInd:         make(chan ublox.TimeLs),
+		UbloxLsInd:         make(chan TimeLsIndication),
 		Close:              make(chan bool),
 		leapFile:           *leapData,
 		allowedLeapSources: map[uint8]bool{ublox.LeapSourceGPS: true},
@@ -152,7 +152,7 @@ func Test_processLeapIndication_MissedLeapZero(t *testing.T) {
 func Test_processLeapIndication_MissedLeapNotZero(t *testing.T) {
 	leapData := readTestData(t)
 	lm := &LeapManager{
-		UbloxLsInd:         make(chan ublox.TimeLs),
+		UbloxLsInd:         make(chan TimeLsIndication),
 		Close:              make(chan bool),
 		leapFile:           *leapData,
 		allowedLeapSources: map[uint8]bool{ublox.LeapSourceGPS: true},
@@ -182,7 +182,7 @@ func Test_processLeapIndication_MissedLeapNotZero(t *testing.T) {
 func Test_processLeapIndication_BeiDouAllowed(t *testing.T) {
 	leapData := readTestData(t)
 	lm := &LeapManager{
-		UbloxLsInd:         make(chan ublox.TimeLs),
+		UbloxLsInd:         make(chan TimeLsIndication),
 		Close:              make(chan bool),
 		leapFile:           *leapData,
 		allowedLeapSources: map[uint8]bool{ublox.LeapSourceGPS: true, ublox.LeapSourceBeiDou: true},
@@ -207,7 +207,7 @@ func Test_processLeapIndication_BeiDouAllowed(t *testing.T) {
 func Test_processLeapIndication_SourceRejected(t *testing.T) {
 	leapData := readTestData(t)
 	lm := &LeapManager{
-		UbloxLsInd:         make(chan ublox.TimeLs),
+		UbloxLsInd:         make(chan TimeLsIndication),
 		Close:              make(chan bool),
 		leapFile:           *leapData,
 		allowedLeapSources: map[uint8]bool{ublox.LeapSourceGPS: true},
@@ -258,7 +258,7 @@ func Test_populateLeapDataCmGood(t *testing.T) {
 	os.Setenv("NODE_NAME", "test-node-name")
 	client := fake.NewSimpleClientset(cm)
 	lm := &LeapManager{
-		UbloxLsInd:  make(chan ublox.TimeLs),
+		UbloxLsInd:  make(chan TimeLsIndication),
 		Close:       make(chan bool),
 		client:      client,
 		namespace:   "openshift-ptp",
@@ -287,7 +287,7 @@ func Test_populateLeapDataCmBadSec(t *testing.T) {
 	os.Setenv("NODE_NAME", "test-node-name")
 	client := fake.NewSimpleClientset(cm)
 	lm := &LeapManager{
-		UbloxLsInd:  make(chan ublox.TimeLs),
+		UbloxLsInd:  make(chan TimeLsIndication),
 		Close:       make(chan bool),
 		client:      client,
 		namespace:   "openshift-ptp",
@@ -311,7 +311,7 @@ func Test_populateLeapDataCmBadTime(t *testing.T) {
 	os.Setenv("NODE_NAME", "test-node-name")
 	client := fake.NewSimpleClientset(cm)
 	lm := &LeapManager{
-		UbloxLsInd:  make(chan ublox.TimeLs),
+		UbloxLsInd:  make(chan TimeLsIndication),
 		Close:       make(chan bool),
 		client:      client,
 		namespace:   "openshift-ptp",
@@ -328,7 +328,7 @@ func Test_populateWithFile(t *testing.T) {
 	}
 	client := fake.NewSimpleClientset(cm)
 	lm := &LeapManager{
-		UbloxLsInd:   make(chan ublox.TimeLs),
+		UbloxLsInd:   make(chan TimeLsIndication),
 		Close:        make(chan bool),
 		client:       client,
 		namespace:    "openshift-ptp",
@@ -354,7 +354,7 @@ func Test_handleLeapIndication(t *testing.T) {
 	os.Setenv("NODE_NAME", "test-node-name")
 	client := fake.NewSimpleClientset(cm)
 	lm := &LeapManager{
-		UbloxLsInd:         make(chan ublox.TimeLs),
+		UbloxLsInd:         make(chan TimeLsIndication),
 		Close:              make(chan bool),
 		client:             client,
 		namespace:          "openshift-ptp",
@@ -476,7 +476,7 @@ func Test_Run(t *testing.T) {
 		Valid:         3,
 	}
 	select {
-	case lm.UbloxLsInd <- *timeLs:
+	case lm.UbloxLsInd <- TimeLsIndication{TimeLs: *timeLs}:
 	case <-time.After(100 * time.Millisecond):
 		assert.FailNow(t, "failed to send event to leap manager")
 	}

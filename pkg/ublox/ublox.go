@@ -7,12 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 
 	"github.com/golang/glog"
+	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/utils"
 )
 
 const (
@@ -121,14 +124,16 @@ func defaultUblxCmds() CommandList {
 type pollProcess interface {
 	Pid() int
 	Kill() error
+	Terminate() error
 	Wait() error
 }
 
 type pollExecProcess struct{ cmd *exec.Cmd }
 
-func (p *pollExecProcess) Pid() int    { return p.cmd.Process.Pid }
-func (p *pollExecProcess) Kill() error { return p.cmd.Process.Kill() }
-func (p *pollExecProcess) Wait() error { return p.cmd.Wait() }
+func (p *pollExecProcess) Pid() int         { return p.cmd.Process.Pid }
+func (p *pollExecProcess) Kill() error      { return p.cmd.Process.Kill() }
+func (p *pollExecProcess) Terminate() error { return p.cmd.Process.Signal(syscall.SIGTERM) }
+func (p *pollExecProcess) Wait() error      { return p.cmd.Wait() }
 
 // startPollProcess launches the long-running ubxtool poll process and returns
 // a stdout reader and a process handle. Replace in tests to inject a mock.
@@ -193,8 +198,13 @@ func normalizeReportedOutput(output string) string {
 // protocol version is detected and before SAVE.
 // Returns an error if the underlying gps channel is not available or the protocol version could not be detected.
 func NewUblox(config *InitConfig) (*UBlox, error) {
+	return NewUbloxContext(context.Background(), config)
+}
+
+// NewUbloxContext lets retirement stop initialization between hardware commands.
+func NewUbloxContext(ctx context.Context, config *InitConfig) (*UBlox, error) {
 	u := UBlox{broker: newMessageBroker()}
-	if err := u.Init(config); err != nil {
+	if err := u.init(ctx, config); err != nil {
 		return &u, err
 	}
 	return &u, nil
@@ -214,9 +224,19 @@ func (u *UBlox) Subscribe(ctx context.Context, types ...MessageType) *Subscripti
 // initialization commands, and sets up the core message types required for
 // both GNSS monitoring and ts2phc.
 func (u *UBlox) Init(config *InitConfig) error {
+	return u.init(context.Background(), config)
+}
+
+func (u *UBlox) init(ctx context.Context, config *InitConfig) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	runner, err := NewCommandRunner()
 	if err != nil {
 		return fmt.Errorf("no version detected: %w", err)
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	u.protoVersion = runner.protoVersion
 	runner.receiver = u
@@ -234,6 +254,10 @@ func (u *UBlox) Init(config *InitConfig) error {
 
 	var errs []error
 	for _, cmd := range cmds {
+		if ctx.Err() != nil {
+			errs = append(errs, ctx.Err())
+			break
+		}
 		var output string
 		var runErr error
 		if isPollCommand(cmd.Args) && !isAckCommand(cmd.Args) {
@@ -282,6 +306,9 @@ func (u *UBlox) Init(config *InitConfig) error {
 func (u *UBlox) UbloxPollInit() {
 	if u.getStatus() != ubxtoolNew && u.getStatus() != ubxtoolDead {
 		return
+	}
+	if u.proc != nil { // reap the previous poll process before replacing its handle
+		u.UbloxPollReset()
 	}
 
 	stdout, proc, err := startPollProcess(u.protoVersion)
@@ -399,6 +426,7 @@ func (u *UBlox) UbloxPollReset() {
 	if doneCh != nil {
 		<-doneCh
 	}
+	u.proc = nil
 	if u.getStatus() != ubxtoolStopped {
 		u.setStatus(ubxtoolDead)
 	}
@@ -412,11 +440,17 @@ func (u *UBlox) UbloxPollStop() {
 	}
 	glog.Infof("Stopping ubxtool polling with PID=%d", u.proc.Pid())
 	doneCh := u.stopPollReader()
-	_ = u.proc.Kill()
+	if err := u.proc.Terminate(); !errors.Is(err, os.ErrProcessDone) {
+		if err != nil {
+			glog.Errorf("Failed to send SIGTERM to ubxtool: %v", err)
+		}
+		defer utils.KillAfterGrace("ubxtool poll", u.proc.Kill).Stop()
+	}
 	_ = u.proc.Wait()
 	if doneCh != nil {
 		<-doneCh
 	}
+	u.proc = nil
 }
 
 // ExtractOffset extracts the tAcc offset from a single ubxtool data line.

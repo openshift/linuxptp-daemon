@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/golang/glog"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
@@ -259,10 +260,12 @@ func (dn *Daemon) doSyncStatusUpdate(force bool) {
 	}
 
 	// --- Get + mutate + update with conflict retry ---
+	ctx, cancel := context.WithTimeout(dn.ctx, 5*time.Second)
+	defer cancel()
 	const maxRetries = 3
 	for attempt := 0; attempt < maxRetries; attempt++ {
 		ptpDev, err := dn.ptpClient.PtpV1().NodePtpDevices(PtpNamespace).Get(
-			context.TODO(), dn.nodeName, metav1.GetOptions{})
+			ctx, dn.nodeName, metav1.GetOptions{})
 		if err != nil {
 			glog.Errorf("runSyncStatusUpdate: failed to get NodePtpDevice CR for node %s: %v", dn.nodeName, err)
 			return
@@ -292,7 +295,7 @@ func (dn *Daemon) doSyncStatusUpdate(force bool) {
 		}
 
 		_, err = dn.ptpClient.PtpV1().NodePtpDevices(PtpNamespace).UpdateStatus(
-			context.TODO(), ptpDev, metav1.UpdateOptions{})
+			ctx, ptpDev, metav1.UpdateOptions{})
 		if err == nil {
 			return
 		}

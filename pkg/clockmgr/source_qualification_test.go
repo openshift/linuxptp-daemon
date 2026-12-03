@@ -15,6 +15,7 @@ import (
 
 func TestSourceQualificationSnapshots(t *testing.T) {
 	// Reset/remove touch shared debug state, so keep this test serial.
+	// Source readiness is retained in snapshots but does not imply aggregate lock.
 	m := clockmgr.Init("test", make(chan event.Event), nil, nil, nil, nil)
 	set := qualificationPublisher(t, m)
 	set(true)
@@ -30,6 +31,7 @@ func TestSourceQualificationSnapshots(t *testing.T) {
 	set(false)
 	require.False(t, receiveStatsSnapshot(t, m.StatsUpdatesCh()).SourceQualified["ptp4l.0.config"])
 	require.True(t, stats.SourceQualified["ptp4l.0.config"], "snapshot is detached")
+	// A replacement, reset, or removal must invalidate the old publisher.
 	newSet := qualificationPublisher(t, m)
 	require.False(t, receiveStatsSnapshot(t, m.StatsUpdatesCh()).SourceQualified["ptp4l.0.config"])
 	set(true)
@@ -54,7 +56,7 @@ func qualificationPublisher(t *testing.T, m *clockmgr.ClockManager) func(bool) {
 	require.NoError(t, err)
 	require.NoError(t, m.AddClock(clk))
 	generation, err := m.ConfigureSourceQualification("ptp4l.0.config", []string{"tr0"}, utils.QualificationConfig{
-		QualifiedThreshold: 100, DisqualifiedThreshold: 200, QualifiedSamples: 1, DisqualifiedSamples: 1})
+		QualifiedThreshold: 100, DisqualifiedThreshold: 200, QualifiedSamples: 1, DisqualifiedSamples: 1}, nil)
 	require.NoError(t, err)
 	return func(qualified bool) {
 		if qualified {
@@ -67,14 +69,16 @@ func qualificationPublisher(t *testing.T, m *clockmgr.ClockManager) func(bool) {
 }
 
 func TestSourceQualificationEventRoundTrip(t *testing.T) {
+	// Queued observations are not readiness until the clock evaluates them;
+	// an averaged offset must not be counted as a fresh qualification sample.
 	events := make(chan event.Event, 2)
 	m := clockmgr.Init("test", events, nil, nil, nil, nil)
 	qualificationPublisher(t, m)
 	generation, err := m.ConfigureSourceQualification("ptp4l.0.config", []string{"tr0"}, utils.QualificationConfig{
-		QualifiedThreshold: 100, DisqualifiedThreshold: 200, QualifiedSamples: 2, DisqualifiedSamples: 1})
+		QualifiedThreshold: 100, DisqualifiedThreshold: 200, QualifiedSamples: 2, DisqualifiedSamples: 1}, nil)
 	require.NoError(t, err)
-	role := &event.PTPSourceObservation{Generation: generation, PortRole: utils.ToPtr(parserconstants.PortRoleSlave), Reply: make(chan event.SourceQualification, 1)}
-	sample := &event.PTPSourceObservation{Generation: generation, ServoState: "s2", Offset: 10, Reply: make(chan event.SourceQualification, 1)}
+	role := &event.PTPSourceObservation{Generation: generation, PortRole: utils.ToPtr(parserconstants.PortRoleSlave)}
+	sample := &event.PTPSourceObservation{Generation: generation, ServoState: "s2", Offset: 10}
 	wrap := func(data event.EventData) event.Event {
 		return event.Event{Source: event.PTP4l, CfgName: "ptp4l.0.config", IFace: "tr0", Data: data}
 	}
@@ -82,20 +86,76 @@ func TestSourceQualificationEventRoundTrip(t *testing.T) {
 	events <- wrap(sample)
 	require.False(t, clockmgr.SnapshotStatsForTest(m, []process.StatsRequest{{ClockID: "ptp4l.0.config"}}).SourceQualified["ptp4l.0.config"], "queued observations are not evaluated readiness")
 	m.ProcessEvent(<-events)
-	require.Equal(t, event.PTP4l, (<-role.Reply).SourceType)
+	selected, exists := m.SourceQualification("ptp4l.0.config")
+	require.True(t, exists)
+	require.Equal(t, "tr0", selected.IFace)
 	m.ProcessEvent(<-events)
-	result := <-sample.Reply
+	result, exists := m.SourceQualification("ptp4l.0.config")
+	require.True(t, exists)
 	require.False(t, result.Qualified)
 	require.Equal(t, clock.PTPPortSource{Port: "tr0"}, result.Source)
 	m.ProcessEvent(wrap(&event.OffsetData{State: event.PTP_LOCKED, Offset: 10}))
 	require.False(t, clockmgr.SnapshotStatsForTest(m, []process.StatsRequest{{ClockID: "ptp4l.0.config"}}).SourceQualified["ptp4l.0.config"], "averaged offsets must not count as fresh qualification samples")
 	m.ProcessEvent(wrap(sample))
-	require.True(t, (<-sample.Reply).Qualified)
+	result, exists = m.SourceQualification("ptp4l.0.config")
+	require.True(t, exists && result.Qualified)
 	m.SetApplying(true)
 	m.ProcessEvent(wrap(sample))
-	require.Empty(t, (<-sample.Reply).SourceType, "suppressed input still gets a rejection reply")
+	require.True(t, receiveStatsSnapshot(t, m.StatsUpdatesCh()).SourceQualified["ptp4l.0.config"], "status suppression must not hide source qualification")
 	m.SetApplying(false)
 	m.RemoveAllClocks()
 	m.ProcessEvent(wrap(sample))
-	require.Empty(t, (<-sample.Reply).SourceType, "removed clocks must not strand their old scanner")
+	_, exists = m.SourceQualification("ptp4l.0.config")
+	require.False(t, exists, "removed clocks must ignore their old scanner")
+}
+
+func TestSourceTransitionsDuringApply(t *testing.T) {
+	m := clockmgr.Init("test", make(chan event.Event), nil, nil, nil, nil)
+	qualificationPublisher(t, m)
+	generation, err := m.ConfigureSourceQualification("ptp4l.0.config", []string{"tr0", "tr1"}, utils.QualificationConfig{
+		QualifiedThreshold: 100, DisqualifiedThreshold: 200, QualifiedSamples: 1, DisqualifiedSamples: 1}, nil)
+	require.NoError(t, err)
+	send := func(iface string, observation *event.PTPSourceObservation) {
+		m.ProcessEvent(event.Event{Source: event.PTP4l, CfgName: "ptp4l.0.config", IFace: iface, Data: observation})
+	}
+	role := &event.PTPSourceObservation{Generation: generation, PortRole: utils.ToPtr(parserconstants.PortRoleSlave)}
+	sample := &event.PTPSourceObservation{Generation: generation, ServoState: "s2", Offset: 10}
+	m.SetApplying(true)
+	send("tr0", role)
+	send("tr0", sample)
+	result, exists := m.SourceQualification("ptp4l.0.config")
+	require.True(t, exists)
+	require.Equal(t, "tr0", result.IFace)
+	require.True(t, result.Qualified, "one-shot startup evidence must not wait for apply")
+
+	// A loss after selecting tr1 must take effect in order.
+	send("tr0", &event.PTPSourceObservation{Generation: generation, PortRole: utils.ToPtr(parserconstants.PortRoleMaster)})
+	send("tr1", &event.PTPSourceObservation{Generation: generation, PortRole: utils.ToPtr(parserconstants.PortRoleSlave)})
+	send("", &event.PTPSourceObservation{Generation: generation, SourceLost: true})
+	send("tr1", sample)
+	result, _ = m.SourceQualification("ptp4l.0.config")
+	require.Equal(t, "tr1", result.IFace)
+	require.False(t, result.Qualified, "later source loss must invalidate the selection")
+	send("tr1", &event.PTPSourceObservation{Generation: generation, PortRole: utils.ToPtr(parserconstants.PortRoleSlave)})
+	send("tr1", sample)
+	result, _ = m.SourceQualification("ptp4l.0.config")
+	require.True(t, result.Qualified)
+}
+
+func TestSourceTransitionRejectsOldQualificationGeneration(t *testing.T) {
+	m := clockmgr.Init("test", make(chan event.Event), nil, nil, nil, nil)
+	qualificationPublisher(t, m)
+	old, exists := m.SourceQualification("ptp4l.0.config")
+	require.True(t, exists)
+	generation, err := m.ConfigureSourceQualification("ptp4l.0.config", []string{"tr0"}, utils.QualificationConfig{
+		QualifiedThreshold: 100, DisqualifiedThreshold: 200, QualifiedSamples: 1, DisqualifiedSamples: 1}, nil)
+	require.NoError(t, err)
+	m.ProcessEvent(event.Event{Source: event.PTP4l, CfgName: "ptp4l.0.config", IFace: "tr0",
+		Data: &event.PTPSourceObservation{Generation: old.Generation, PortRole: utils.ToPtr(parserconstants.PortRoleSlave)}})
+	m.ProcessEvent(event.Event{Source: event.PTP4l, CfgName: "ptp4l.0.config", IFace: "tr0",
+		Data: &event.PTPSourceObservation{Generation: generation, ServoState: "s2", Offset: 10}})
+	result, exists := m.SourceQualification("ptp4l.0.config")
+	require.True(t, exists)
+	require.Empty(t, result.IFace)
+	require.False(t, result.Qualified, "an obsolete selected port must not establish availability")
 }
