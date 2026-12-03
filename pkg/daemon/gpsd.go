@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/golang/glog"
@@ -52,7 +51,6 @@ type GPSD struct {
 	processConfig        config.ProcessConfig
 	gmInterface          string
 	messageTag           string
-	ublxTool             *ublox.UBlox
 	gnssInitConfig       *ublox.InitConfig      // optional HardwareConfig GNSS configuration
 	gnssResultsFn        func(results []string) // callback to store GNSS init results
 	gpsdSession          *gpsdlib.Session
@@ -90,7 +88,6 @@ func NewGpsdProcess(serialPort string, gmInterface string, messageTag string, gn
 		gmInterface:    gmInterface,
 		stopped:        false,
 		messageTag:     messageTag,
-		ublxTool:       nil,
 		gnssInitConfig: gnssInitConfig,
 		gnssResultsFn:  gnssResultsFn,
 		cmdRunner:      exec.CommandContext,
@@ -146,9 +143,9 @@ func (g *GPSD) sendGNSSEvent(ev event.Event) {
 		ch = g.processConfig.EventChannel
 	}
 	select {
-	case ch <- ev:
+	case ch <- g.processConfig.ProfileGeneration.Stamp(ev):
 	default:
-		glog.Error("failed to send gnss event to ProcessManager")
+		glog.Errorf("GNSS EVENT CHANNEL FULL for %s: DROPPING event", g.ConfigName())
 	}
 }
 
@@ -176,12 +173,17 @@ func (g *GPSD) setState(s process.State) {
 	g.execMutex.Unlock()
 }
 
+// MarkDead records a failed start without overriding a running or stopping process.
+func (g *GPSD) MarkDead() {
+	process.MarkDead(&g.execMutex, &g.state)
+}
+
 // Stop terminates GPSD and waits for its monitoring goroutines to exit.
 func (g *GPSD) Stop() error {
 	glog.Infof("stopping %s...", g.name)
 	g.execMutex.Lock()
 	st := g.state
-	if st == process.Created || st == process.Stopping || st == process.Stopped || st == process.Dead {
+	if st == process.Created || st == process.Stopping || st == process.Stopped {
 		g.execMutex.Unlock()
 		glog.Infof("%s is already stopped", g.name)
 		return nil
@@ -189,31 +191,26 @@ func (g *GPSD) Stop() error {
 	g.state = process.Stopping
 	cmd := g.cmd
 	stopCh := g.stopCh
-	ublx := g.ublxTool
 	cancel := g.monitorCancel
 	g.execMutex.Unlock()
 
-	if ublx != nil {
-		ublx.UbloxPollStop()
-	}
 	if stopCh != nil {
 		close(stopCh)
 	}
 	if cancel != nil {
 		cancel()
 	}
-	if cmd != nil {
+	var signalErr error
+	if st == process.Running && cmd != nil {
 		glog.Infof("Sending TERM to PID: %d", cmd.Pid())
-		err := cmd.Signal(syscall.SIGTERM)
-		if err != nil {
-			err = fmt.Errorf("process %s (%d) failed to terminate", g.name, cmd.Pid())
-			glog.Info(err.Error())
-			return err
+		if err := terminateChild(g.name, cmd); err != nil {
+			signalErr = fmt.Errorf("process %s (%d) failed to terminate: %w", g.name, cmd.Pid(), err)
 		}
 	}
 	glog.Info("GPSD: waiting for all child routines to exit")
 	g.wg.Wait()
-	return nil
+	g.setState(process.Stopped)
+	return signalErr
 }
 
 // resetSerialPort resets the serial device to a sane state before starting gpsd.
@@ -244,19 +241,23 @@ func (g *GPSD) ProcessStatus(status int64) {
 
 // run starts GPSD and waits for the child process to exit in a worker goroutine.
 func (g *GPSD) run() {
-	g.wg.Add(1)
 	go func() {
 		defer g.wg.Done()
 		defer func() {
-			if g.State() == process.Stopping {
-				g.setState(process.Stopped)
+			// Only Stop publishes Stopped, after joining both workers.
+			g.execMutex.Lock()
+			stopping := g.state == process.Stopping
+			if !stopping {
+				g.state = process.Dead
+			}
+			g.execMutex.Unlock()
+			if stopping {
 				glog.Infof("Process %s terminated", g.name)
 			} else {
-				g.setState(process.Dead)
 				glog.Infof("Process %s exited unexpectedly", g.name)
 			}
 			g.ProcessStatus(PtpProcessDown)
-			sendProcessStatusEvent(g.eventCh, event.GPSD, cfgNameFromMessageTag(g.messageTag), g.ClockType(), g.gmInterface, PtpProcessDown)
+			sendProcessStatusEvent(g.processConfig.ProfileGeneration, g.eventCh, event.GPSD, cfgNameFromMessageTag(g.messageTag), g.ClockType(), g.gmInterface, PtpProcessDown)
 		}()
 
 		g.execMutex.RLock()
@@ -273,21 +274,22 @@ func (g *GPSD) run() {
 		if resetErr := g.resetSerialPort(g.monitorCtx); resetErr != nil {
 			glog.Warningf("gpsd: proceeding with start despite serial port reset failure: %v", resetErr)
 		}
+		// Startup and Stop compete to own the GPSD child.
+		g.execMutex.Lock()
+		if g.state == process.Stopping || g.monitorCtx.Err() != nil {
+			g.execMutex.Unlock()
+			return
+		}
 		err := cmd.Start()
 		if err != nil {
+			g.execMutex.Unlock()
 			glog.Errorf("run() error starting %s: %v", g.Name(), err)
 			return
 		}
-		g.execMutex.Lock()
-		if g.state == process.Stopping {
-			g.execMutex.Unlock()
-			_ = cmd.Signal(syscall.SIGTERM)
-		} else {
-			g.state = process.Running
-			g.execMutex.Unlock()
-			g.ProcessStatus(PtpProcessUp)
-			sendProcessStatusEvent(g.eventCh, event.GPSD, cfgNameFromMessageTag(g.messageTag), g.ClockType(), g.gmInterface, PtpProcessUp)
-		}
+		g.state = process.Running
+		g.execMutex.Unlock()
+		g.ProcessStatus(PtpProcessUp)
+		sendProcessStatusEvent(g.processConfig.ProfileGeneration, g.eventCh, event.GPSD, cfgNameFromMessageTag(g.messageTag), g.ClockType(), g.gmInterface, PtpProcessUp)
 
 		err = cmd.Wait()
 		if err != nil {
@@ -297,7 +299,7 @@ func (g *GPSD) run() {
 }
 
 // Start starts the GPSD process.
-func (g *GPSD) Start(_ context.Context) error {
+func (g *GPSD) Start(ctx context.Context) error {
 	g.execMutex.Lock()
 	st := g.state
 	switch st {
@@ -314,8 +316,12 @@ func (g *GPSD) Start(_ context.Context) error {
 		g.cmd = g.cmd.Clone()
 	}
 	startGNSS := st == process.Created || st == process.Stopped
-	if st == process.Stopped {
-		g.monitorCtx, g.monitorCancel = context.WithCancel(context.Background())
+	// Reserve the workers before Stop can acquire execMutex and wait.
+	g.wg.Add(1)
+	if startGNSS {
+		g.wg.Add(1)
+		g.monitorCancel()
+		g.monitorCtx, g.monitorCancel = context.WithCancel(ctx)
 	}
 	g.state = process.Starting
 	g.execMutex.Unlock()
@@ -329,7 +335,6 @@ func (g *GPSD) Start(_ context.Context) error {
 
 // monitorGNSSEventsWithUblox monitors typed GNSS messages from ubxtool.
 func (g *GPSD) monitorGNSSEventsWithUblox() {
-	g.wg.Add(1)
 	go func() {
 		defer g.wg.Done()
 		defer g.sendGNSSEvent(event.Event{
@@ -340,8 +345,12 @@ func (g *GPSD) monitorGNSSEventsWithUblox() {
 			Reset:     true,
 		})
 
-		for {
-			ublx, err := ublox.NewUblox(g.gnssInitConfig)
+		for g.monitorCtx.Err() == nil {
+			ublx, err := ublox.NewUbloxContext(g.monitorCtx, g.gnssInitConfig)
+			if g.monitorCtx.Err() != nil {
+				ublx.UbloxPollStop()
+				return
+			}
 			if ublx != nil && len(ublx.InitResults()) > 0 && g.gnssResultsFn != nil {
 				g.gnssResultsFn(ublx.InitResults())
 			}
@@ -359,8 +368,9 @@ func (g *GPSD) monitorGNSSEventsWithUblox() {
 					continue
 				}
 			}
-			g.ublxTool = ublx
-			if err = g.pollForMessages(); err == nil {
+			err = g.pollForMessages(ublx)
+			ublx.UbloxPollStop()
+			if err == nil {
 				return
 			}
 			glog.Errorf("Retrying ubxtool monitor loop: %s", err)
@@ -369,16 +379,17 @@ func (g *GPSD) monitorGNSSEventsWithUblox() {
 }
 
 // pollForMessages receives typed UBX messages and processes GNSS status.
-func (g *GPSD) pollForMessages() error {
+func (g *GPSD) pollForMessages(ublx *ublox.UBlox) error {
 	ticker := time.NewTicker(GNSSMONITOR_INTERVAL)
 	defer ticker.Stop()
 	g.resetiTOWMatch()
-	subscription := g.ublxTool.Subscribe(g.monitorCtx,
+	subscription := ublx.Subscribe(g.monitorCtx,
 		ublox.NavClockType,
 		ublox.NavStatusType,
 		ublox.NavTimeLsType,
 	)
-	g.ublxTool.UbloxPollInit()
+	defer subscription.Cancel()
+	ublx.UbloxPollInit()
 	missedTickers := 0
 	iTOWEventSinceLastTick := false
 	g.execMutex.RLock()
@@ -394,12 +405,12 @@ func (g *GPSD) pollForMessages() error {
 				missedTickers++
 				if missedTickers > 3 {
 					g.resetiTOWMatch()
-					g.ublxTool.UbloxPollReset()
+					ublx.UbloxPollReset()
 					missedTickers = 0
 				}
 			}
 			iTOWEventSinceLastTick = false
-			g.ublxTool.UbloxPollInit()
+			ublx.UbloxPollInit()
 		case message, ok := <-subscription.Messages:
 			if !ok {
 				return fmt.Errorf("ubxtool subscription channel closed unexpectedly")
@@ -424,7 +435,7 @@ func (g *GPSD) processGNSSMessage(message ublox.Message) bool {
 	case ublox.NavClock:
 		g.lastNavClock = &payload
 	case ublox.TimeLs:
-		processTimeLs(payload)
+		g.processTimeLs(payload)
 		return false
 	default:
 		return false
@@ -433,10 +444,10 @@ func (g *GPSD) processGNSSMessage(message ublox.Message) bool {
 }
 
 // processTimeLs forwards leap-second data to the leap manager when available.
-func processTimeLs(timels ublox.TimeLs) {
+func (g *GPSD) processTimeLs(timels ublox.TimeLs) {
 	if manager := leap.GetManager(); manager != nil {
 		select {
-		case manager.UbloxLsInd <- timels:
+		case manager.UbloxLsInd <- leap.TimeLsIndication{TimeLs: timels, ProfileGenerationID: g.processConfig.ProfileGeneration.ID()}:
 		case <-time.After(100 * time.Millisecond):
 			glog.Infof("failed to send leap event updates")
 		}

@@ -3,11 +3,13 @@ package dpll
 import (
 	"errors"
 	"math"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/config"
+	nl "github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/dpll-netlink"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/event"
 	"github.com/stretchr/testify/require"
 )
@@ -29,6 +31,7 @@ func newEstimatorDPLL(t *testing.T, mode event.ClockType, options ...Option) *Dp
 	dpll.phaseOffset = 3
 	dpll.inSpec = true
 	dpll.state = event.PTP_HOLDOVER
+	dpll.holdoverStop = make(chan struct{})
 	t.Cleanup(dpll.ticker.Stop)
 	return dpll
 }
@@ -50,26 +53,22 @@ func TestConstructorEstimatorDrivesBothHoldoverWorkers(t *testing.T) {
 			dpll.stateDecision()
 			require.Zero(t, calls.Load(), "locked hardware must not evaluate a model")
 			dpll.state = event.PTP_HOLDOVER
-			dpll.onHoldover = true
-			dpll.holdoverCloseCh = make(chan bool)
+			stop := make(chan struct{})
+			dpll.holdoverStop = stop
 			done := make(chan struct{})
 			go func() {
-				dpll.holdover()
+				dpll.holdover(stop)
 				close(done)
 			}()
 			t.Cleanup(func() {
-				select {
-				case dpll.holdoverCloseCh <- true:
-				case <-done:
-				case <-time.After(3 * time.Second):
-					t.Fatal("holdover worker did not accept cancellation")
-				}
+				dpll.Lock()
+				dpll.stopHoldover()
+				dpll.Unlock()
 				select {
 				case <-done:
 				case <-time.After(3 * time.Second):
 					t.Fatal("holdover worker did not terminate")
 				}
-				require.False(t, dpll.onHoldover)
 			})
 			deadline := time.NewTimer(3 * time.Second)
 			defer deadline.Stop()
@@ -99,13 +98,40 @@ func TestSharedDefaultEstimateRoundingAndModePolicy(t *testing.T) {
 			offset  int64
 		}{{1499 * time.Millisecond, 1}, {1500 * time.Millisecond, 2}, {40 * time.Second, 40}, {41 * time.Second, 41}} {
 			dpll := newEstimatorDPLL(t, mode)
-			terminal := dpll.advanceHoldover(sample.elapsed)
-			require.False(t, terminal)
+			require.False(t, dpll.advanceHoldover(dpll.holdoverStop, sample.elapsed))
 			require.Equal(t, event.PTP_HOLDOVER, dpll.state)
 			require.Equal(t, sample.offset, dpll.phaseOffset)
 			require.Equal(t, sample.offset <= 40, dpll.inSpec)
 		}
 	}
+}
+
+func TestRelockDiscardsInFlightHoldoverEstimate(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	finish := sync.OnceFunc(func() { close(release) })
+	defer finish()
+	option, err := WithHoldoverModel(holdoverModelFunc(func(time.Duration) (int64, error) {
+		close(started)
+		<-release
+		return 101, nil // Beyond the GNSS holdover's terminal bound.
+	}))
+	require.NoError(t, err)
+	d := newEstimatorDPLL(t, event.GM, option)
+	d.frequencyStatus = DPLL_LOCKED
+	stop := d.holdoverStop
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		d.advanceHoldover(stop, time.Second)
+	}()
+	<-started
+	d.applyStateUpdate([]*nl.DoDeviceGetReply{{ClockID: d.clockId, Type: 1, LockStatus: DPLL_LOCKED}}, nil)
+	require.Equal(t, event.PTP_LOCKED, d.PTPState())
+	finish()
+	<-done
+	require.Equal(t, event.PTP_LOCKED, d.PTPState())
+	require.EqualValues(t, 3, d.PhaseOffset())
+	require.Len(t, d.processConfig.EventChannel, 1, "only the relock may publish")
 }
 
 func TestSharedEstimatorInjectionValidation(t *testing.T) {
@@ -120,7 +146,7 @@ func TestSharedEstimatorInjectionValidation(t *testing.T) {
 	for _, mode := range []event.ClockType{event.GM, event.TBC} {
 		dpll := newEstimatorDPLL(t, mode, nil, option)
 		dpll.MaxInSpecOffset = 100
-		require.False(t, dpll.advanceHoldover(3*time.Second))
+		require.False(t, dpll.advanceHoldover(dpll.holdoverStop, 3*time.Second))
 		require.Equal(t, int64(59), dpll.phaseOffset)
 	}
 }
@@ -135,15 +161,15 @@ func TestLegacyEstimatorErrorsAndUnsignedLimits(t *testing.T) {
 			option, err := WithHoldoverModel(model)
 			require.NoError(t, err)
 			dpll := newEstimatorDPLL(t, mode, option)
-			require.True(t, dpll.advanceHoldover(time.Second))
+			require.True(t, dpll.advanceHoldover(dpll.holdoverStop, time.Second))
 			require.Equal(t, event.PTP_FREERUN, dpll.state)
 			require.False(t, dpll.inSpec)
 		}
 		zeroDrift := newEstimatorDPLL(t, mode, func(d *DpllConfig) { d.LocalMaxHoldoverOffSet = 0 })
-		require.False(t, zeroDrift.advanceHoldover(time.Second))
+		require.False(t, zeroDrift.advanceHoldover(zeroDrift.holdoverStop, time.Second))
 		require.Zero(t, zeroDrift.phaseOffset)
 		negativeElapsed := newEstimatorDPLL(t, mode)
-		require.True(t, negativeElapsed.advanceHoldover(-time.Second))
+		require.True(t, negativeElapsed.advanceHoldover(negativeElapsed.holdoverStop, -time.Second))
 	}
 }
 
@@ -157,18 +183,17 @@ func TestSharedEstimatorLegacyTimeoutAndAbsentOffset(t *testing.T) {
 		require.NoError(t, err)
 		disabled := newEstimatorDPLL(t, mode, option)
 		disabled.LocalHoldoverTimeout = 0
-		disabled.onHoldover = true
-		disabled.holdover()
+		disabled.holdover(disabled.holdoverStop)
 		require.Zero(t, calls.Load())
 		require.Equal(t, event.PTP_FREERUN, disabled.state)
 		require.False(t, disabled.inSpec)
-		require.False(t, disabled.onHoldover)
+		require.Nil(t, disabled.holdoverStop)
 		require.Equal(t, int64(FaultyPhaseOffset), disabled.phaseOffset)
 		noOffset := newEstimatorDPLL(t, mode, option)
 		events := make(chan event.Event, 64)
 		noOffset.processConfig.EventChannel = events
 		noOffset.flags = FlagNoPhaseOffset
-		require.False(t, noOffset.advanceHoldover(time.Second))
+		require.False(t, noOffset.advanceHoldover(noOffset.holdoverStop, time.Second))
 		data := (<-events).Data.(*event.DPLLData)
 		require.Nil(t, data.Offset)
 		require.False(t, data.OutOfSpec)

@@ -24,6 +24,7 @@ func (s *stubProc) Name() string                     { return "stub" }
 func (s *stubProc) ConfigName() string               { return ttestPtp4lConditions }
 func (s *stubProc) Start(context.Context) error      { return nil }
 func (s *stubProc) Stop() error                      { return nil }
+func (s *stubProc) MarkDead()                        {}
 func (s *stubProc) Conditions() map[Action]Condition { return s.conds }
 func (s *stubProc) State() State                     { return Created }
 func (s *stubProc) Profile() *ptpv1.PtpProfile       { return &ptpv1.PtpProfile{} }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -23,30 +24,44 @@ import (
 )
 
 func TestSourceQualificationPolicy(t *testing.T) {
+	// Cover omitted settings, partial overrides, invalid values, and profiles
+	// that do not own an upstream qualification policy.
 	t.Parallel()
 	for _, tc := range []struct {
-		name    string
-		profile string
-		enabled bool
-		want    utils.QualificationConfig
-		wantErr bool
+		name       string
+		profile    string
+		applicable bool
+		want       utils.QualificationConfig
+		wantErr    bool
 	}{
-		{name: "legacy", profile: `{"ptpSettings":{"clockType":"T-BC"}}`},
-		{name: "explicit false remains legacy", profile: `{"ptpSettings":{"clockType":"T-BC"},"ptpClockThreshold":{"ptpSourceUseS3":false}}`},
+		{name: "omitted thresholds use defaults", profile: `{"ptpSettings":{"clockType":"T-BC"}}`, applicable: true,
+			want: utils.QualificationConfig{QualifiedThreshold: 100, DisqualifiedThreshold: 100, QualifiedSamples: 5, DisqualifiedSamples: 5}},
+		{name: "explicit false selects offset mode", profile: `{"ptpSettings":{"clockType":"T-BC"},"ptpClockThreshold":{"ptpSourceUseS3":false}}`, applicable: true,
+			want: utils.QualificationConfig{QualifiedThreshold: 100, DisqualifiedThreshold: 100, QualifiedSamples: 5, DisqualifiedSamples: 5}},
 		{name: "non TBC", profile: `{"ptpClockThreshold":{"ptpSourceQualifiedSamples":1}}`},
-		{name: "defaults", profile: `{"ptpSettings":{"clockType":"T-BC"},"ptpClockThreshold":{"ptpSourceQualifiedSamples":2}}`, enabled: true,
+		{name: "controlled TT", profile: `{"ptpSettings":{"clockType":"T-BC","controllingProfile":"tr"},"ptpClockThreshold":{"ptpSourceQualifiedSamples":0}}`},
+		{name: "HA system clock", profile: `{"ptpSettings":{"clockType":"T-BC","haProfiles":"member0,member1"}}`},
+		{name: "max offset fallback without source settings", profile: `{"ptpSettings":{"clockType":"T-BC"},"ptpClockThreshold":{"maxOffsetThreshold":250}}`, applicable: true,
+			want: utils.QualificationConfig{QualifiedThreshold: 250, DisqualifiedThreshold: 250, QualifiedSamples: 5, DisqualifiedSamples: 5}},
+		{name: "in sync fallback without thresholds", profile: `{"ptpSettings":{"clockType":"T-BC","inSyncConditionThreshold":"500"}}`, applicable: true,
+			want: utils.QualificationConfig{QualifiedThreshold: 500, DisqualifiedThreshold: 500, QualifiedSamples: 5, DisqualifiedSamples: 5}},
+		{name: "leading zero in sync fallback is decimal", profile: `{"ptpSettings":{"clockType":"T-BC","inSyncConditionThreshold":"0100"}}`, applicable: true,
+			want: utils.QualificationConfig{QualifiedThreshold: 100, DisqualifiedThreshold: 100, QualifiedSamples: 5, DisqualifiedSamples: 5}},
+		{name: "defaults", profile: `{"ptpSettings":{"clockType":"T-BC"},"ptpClockThreshold":{"ptpSourceQualifiedSamples":2}}`, applicable: true,
 			want: utils.QualificationConfig{QualifiedThreshold: 100, DisqualifiedThreshold: 100, QualifiedSamples: 2, DisqualifiedSamples: 5}},
-		{name: "in sync migration fallback", profile: `{"ptpSettings":{"clockType":"T-BC","inSyncConditionThreshold":"500"},"ptpClockThreshold":{"ptpSourceQualifiedSamples":1}}`, enabled: true,
+		{name: "in sync migration fallback", profile: `{"ptpSettings":{"clockType":"T-BC","inSyncConditionThreshold":"500"},"ptpClockThreshold":{"ptpSourceQualifiedSamples":1}}`, applicable: true,
 			want: utils.QualificationConfig{QualifiedThreshold: 500, DisqualifiedThreshold: 500, QualifiedSamples: 1, DisqualifiedSamples: 5}},
-		{name: "partial pair", profile: `{"ptpSettings":{"clockType":"T-BC"},"ptpClockThreshold":{"maxOffsetThreshold":200,"ptpSourceQualifiedThreshold":50}}`, enabled: true,
+		{name: "partial pair", profile: `{"ptpSettings":{"clockType":"T-BC"},"ptpClockThreshold":{"maxOffsetThreshold":200,"ptpSourceQualifiedThreshold":50}}`, applicable: true,
 			want: utils.QualificationConfig{QualifiedThreshold: 50, DisqualifiedThreshold: 200, QualifiedSamples: 5, DisqualifiedSamples: 5}},
 		{name: "invalid resolved pair", profile: `{"ptpSettings":{"clockType":"T-BC"},"ptpClockThreshold":{"ptpSourceQualifiedThreshold":500}}`, wantErr: true},
-		{name: "explicit source values independent of invalid InSync", profile: `{"ptpSettings":{"clockType":"T-BC","inSyncConditionThreshold":"invalid"},"ptpClockThreshold":{"ptpSourceQualifiedThreshold":20,"ptpSourceDisqualifiedThreshold":40,"ptpSourceQualifiedSamples":2,"ptpSourceDisqualifiedSamples":3}}`, enabled: true,
+		{name: "explicit source values independent of invalid InSync", profile: `{"ptpSettings":{"clockType":"T-BC","inSyncConditionThreshold":"invalid"},"ptpClockThreshold":{"ptpSourceQualifiedThreshold":20,"ptpSourceDisqualifiedThreshold":40,"ptpSourceQualifiedSamples":2,"ptpSourceDisqualifiedSamples":3}}`, applicable: true,
 			want: utils.QualificationConfig{QualifiedThreshold: 20, DisqualifiedThreshold: 40, QualifiedSamples: 2, DisqualifiedSamples: 3}},
-		{name: "S3 opt in", profile: `{"ptpSettings":{"clockType":"T-BC"},"ptpClockThreshold":{"ptpSourceUseS3":true}}`, enabled: true,
+		{name: "S3 mode", profile: `{"ptpSettings":{"clockType":"T-BC"},"ptpClockThreshold":{"ptpSourceUseS3":true}}`, applicable: true,
 			want: utils.QualificationConfig{UseS3: true, QualifiedThreshold: 100, DisqualifiedThreshold: 100, QualifiedSamples: 5, DisqualifiedSamples: 5}},
-		{name: "NTP fallback", profile: `{"ptpSettings":{"clockType":"T-BC"},"plugins":{"ntpfailover":{"gnssFailover":true}},"ptpClockThreshold":{"ptpSourceUseS3":true}}`, enabled: true,
+		{name: "NTP fallback", profile: `{"ptpSettings":{"clockType":"T-BC"},"plugins":{"ntpfailover":{"gnssFailover":true}},"ptpClockThreshold":{"ptpSourceUseS3":true}}`, applicable: true,
 			want: utils.QualificationConfig{UseS3: true, QualifiedThreshold: 1000, DisqualifiedThreshold: 1000, QualifiedSamples: 5, DisqualifiedSamples: 5}},
+		{name: "NTP fallback without thresholds", profile: `{"ptpSettings":{"clockType":"T-BC"},"plugins":{"ntpfailover":{"gnssFailover":true}}}`, applicable: true,
+			want: utils.QualificationConfig{QualifiedThreshold: 1000, DisqualifiedThreshold: 1000, QualifiedSamples: 5, DisqualifiedSamples: 5}},
 		{name: "zero threshold", profile: `{"ptpSettings":{"clockType":"T-BC"},"ptpClockThreshold":{"ptpSourceQualifiedThreshold":0}}`, wantErr: true},
 		{name: "negative count", profile: `{"ptpSettings":{"clockType":"T-BC"},"ptpClockThreshold":{"ptpSourceDisqualifiedSamples":-1}}`, wantErr: true},
 		{name: "invalid fallback", profile: `{"ptpSettings":{"clockType":"T-BC","inSyncConditionThreshold":"NaN"},"ptpClockThreshold":{"ptpSourceQualifiedSamples":1}}`, wantErr: true},
@@ -61,8 +76,8 @@ func TestSourceQualificationPolicy(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			require.Equal(t, tc.enabled, policy.enabled)
-			if tc.enabled {
+			require.Equal(t, tc.applicable, policy.applicable)
+			if tc.applicable {
 				require.Equal(t, tc.want, policy.config)
 			}
 		})
@@ -70,6 +85,8 @@ func TestSourceQualificationPolicy(t *testing.T) {
 }
 
 func TestSourceQualificationFreshSamplesAndHardware(t *testing.T) {
+	// Both offset and S3 policies require a selected port; switching ports
+	// clears prior qualification and requires fresh evidence.
 	t.Parallel()
 	for _, useS3 := range []bool{false, true} {
 		name := "offset"
@@ -83,12 +100,11 @@ func TestSourceQualificationFreshSamplesAndHardware(t *testing.T) {
 				ExecProcess:   ExecProcess{name: event.Ptp4lProcessName, configName: "ptp4l.0.config", eventCh: make(chan event.Event, 20)},
 				nodeProfile:   &ptpv1.PtpProfile{},
 				tBCAttributes: tBCProcessAttributes{trIfaceNames: []string{"tr0", "tr1"}, perPortState: map[string]event.PTPState{}},
-				sourceQualification: &sourceQualificationRuntime{
-					apply: func(v bool) error { actions = append(actions, v); return nil },
-				},
+				pm:            sourceInputPlugin(func(v bool) error { actions = append(actions, v); return nil }),
 			}
 			cm := attachQualificationClock(t, p, utils.QualificationConfig{UseS3: useS3, QualifiedThreshold: 100, DisqualifiedThreshold: 200, QualifiedSamples: 2, DisqualifiedSamples: 1})
 			qualified := func() bool {
+				qualificationSnapshot(t, p, cm)
 				result, exists := cm.SourceQualification(p.configName)
 				return exists && result.Qualified
 			}
@@ -105,6 +121,7 @@ func TestSourceQualificationFreshSamplesAndHardware(t *testing.T) {
 			require.True(t, qualified())
 			require.Equal(t, []bool{false, true}, actions)
 			p.forwardSourceData(metric, nil)
+			qualificationSnapshot(t, p, cm)
 			require.Len(t, actions, 2, "no repeated pin application on unchanged readiness")
 			p.forwardSourceData(nil, &parser.PTPEvent{Iface: "tr0", Role: parserconstants.PortRoleUnknown})
 			require.True(t, qualified(), "unknown port diagnostics are not role-loss events")
@@ -130,26 +147,53 @@ func TestSourceQualificationFreshSamplesAndHardware(t *testing.T) {
 }
 
 func TestSourceQualificationHardwareFailure(t *testing.T) {
+	// A failed enable must not change qualification or be retried on unchanged
+	// samples. A later loss and recovery are new transitions with new actions.
 	t.Parallel()
-	fail := true
+	failEnable := true
+	var actions []bool
+	var actionMu sync.Mutex
 	p := &ptpProcess{ExecProcess: ExecProcess{name: event.Ptp4lProcessName, configName: "ptp4l.0.config", eventCh: make(chan event.Event, 10)}, nodeProfile: &ptpv1.PtpProfile{},
 		tBCAttributes: tBCProcessAttributes{activePort: "tr0", trIfaceNames: []string{"tr0"}, perPortState: map[string]event.PTPState{"tr0": event.PTP_LOCKED}},
-		sourceQualification: &sourceQualificationRuntime{apply: func(bool) error {
-			if fail {
+		pm: sourceInputPlugin(func(qualified bool) error {
+			// The action worker and test share the recorded actions and failure switch.
+			actionMu.Lock()
+			defer actionMu.Unlock()
+			actions = append(actions, qualified)
+			if qualified && failEnable {
 				return errors.New("pin update failed")
 			}
 			return nil
-		}},
+		}),
 	}
 	cm := attachQualificationClock(t, p, utils.QualificationConfig{QualifiedThreshold: 100, DisqualifiedThreshold: 200, QualifiedSamples: 1, DisqualifiedSamples: 1})
 	p.forwardSourceData(nil, &parser.PTPEvent{Iface: "tr0", Role: parserconstants.PortRoleSlave})
 	p.forwardSourceData(&parser.Metrics{Iface: "tr0", Offset: 10, ServoState: "s2"}, nil)
-	require.NotEqual(t, event.PTP_LOCKED, p.tBCAttributes.lastAppliedState)
+	qualificationSnapshot(t, p, cm)
 	result, exists := cm.SourceQualification(p.configName)
 	require.True(t, exists && result.Qualified, "hardware failure must not hide source facts")
-	fail = false
+	// The test and action worker share the recorded actions and failure switch.
+	actionMu.Lock()
+	attempts := append([]bool(nil), actions...)
+	failEnable = false
+	actionMu.Unlock()
+	require.Equal(t, []bool{false, true}, attempts)
 	p.forwardSourceData(&parser.Metrics{Iface: "tr0", Offset: 10, ServoState: "s2"}, nil)
-	require.Equal(t, event.PTP_LOCKED, p.tBCAttributes.lastAppliedState, "next fresh sample retries failed hardware action")
+	qualificationSnapshot(t, p, cm)
+	// The test and action worker share the recorded actions.
+	actionMu.Lock()
+	attempts = append([]bool(nil), actions...)
+	actionMu.Unlock()
+	require.Equal(t, []bool{false, true}, attempts, "unchanged samples must not retry a failed action")
+	p.forwardSourceData(nil, &parser.PTPEvent{Iface: "tr0", Role: parserconstants.PortRoleMaster})
+	p.forwardSourceData(nil, &parser.PTPEvent{Iface: "tr0", Role: parserconstants.PortRoleSlave})
+	p.forwardSourceData(&parser.Metrics{Iface: "tr0", Offset: 10, ServoState: "s2"}, nil)
+	qualificationSnapshot(t, p, cm)
+	// The test and action worker share the recorded actions.
+	actionMu.Lock()
+	attempts = append([]bool(nil), actions...)
+	actionMu.Unlock()
+	require.Equal(t, []bool{false, true, false, true}, attempts)
 }
 
 func TestSourceQualificationRejectsInvalidProfileWithoutPanic(t *testing.T) {
@@ -182,6 +226,8 @@ func TestSourceQualificationDoesNotUseUnrelatedHAGroup(t *testing.T) {
 }
 
 func TestQualifiedStartupRetainsPhc2sysLock(t *testing.T) {
+	// A TR profile with phc2sys starts ts2phc only after both source
+	// qualification and the separately evaluated OS-clock lock are present.
 	t.Parallel()
 	profile := &ptpv1.PtpProfile{Name: utils.ToPtr("test"), PtpSettings: map[string]string{"clockType": TBC}, Phc2sysOpts: utils.ToPtr("-a -r"),
 		PtpClockThreshold: &ptpv1.PtpClockThreshold{PtpSourceQualifiedSamples: utils.ToPtr(int64(2))}}
@@ -200,11 +246,13 @@ func TestQualifiedStartupRetainsPhc2sysLock(t *testing.T) {
 	require.True(t, phc.MetByCurrentState(p, nil, stats), "aggregate InSync is not a startup condition")
 }
 
-func TestSourceQualificationCompatibilityConditions(t *testing.T) {
+func TestSourceQualificationDefaultConditions(t *testing.T) {
+	// Omitting source settings still enables the default startup gate; an
+	// invalid policy must not release dependent processes.
 	t.Parallel()
 	profile := &ptpv1.PtpProfile{Name: utils.ToPtr("test"), PtpSettings: map[string]string{"clockType": TBC}}
 	env := ptpProcessEnv{nodeProfile: profile, clockType: event.TBC, topology: &ProfileTopology{}}
-	require.IsType(t, process.OnStateAndOffsetForCount{}, phc2sysOffsetStartCondition(env), "fully unset profiles keep legacy startup")
+	require.Equal(t, process.OnSourceQualified{ConfigName: "ptp4l.0.config"}, phc2sysOffsetStartCondition(env), "omitted source settings still gate startup on qualification")
 	profile.PtpClockThreshold = &ptpv1.PtpClockThreshold{PtpSourceQualifiedSamples: utils.ToPtr(int64(1))}
 	cond := ts2phcConditionsForTBC(&ptpProcess{}, env)[process.ActionStart].(process.StateAwareCondition)
 	stats := process.EventStats{SourceQualified: map[string]bool{"ptp4l.0.config": true}}
@@ -212,6 +260,27 @@ func TestSourceQualificationCompatibilityConditions(t *testing.T) {
 	profile.PtpClockThreshold.PtpSourceQualifiedSamples = utils.ToPtr(int64(0))
 	require.IsType(t, process.Never{}, phc2sysOffsetStartCondition(env), "invalid policy fails closed")
 	require.IsType(t, process.Never{}, ts2phcConditionsForTBC(&ptpProcess{}, env)[process.ActionStart])
+}
+
+func TestSourceQualificationDefaultConfiguration(t *testing.T) {
+	t.Parallel()
+	profile := &ptpv1.PtpProfile{Name: utils.ToPtr("default-policy"), PtpSettings: map[string]string{"clockType": TBC}}
+	cm := clockmgr.Init("test", make(chan event.Event), nil, nil, nil, nil)
+	clk, err := clock.NewTBC("ptp4l.0.config", cm.GetUtcOffset, &pmc.MockClient{}, "ptp4l.1.config")
+	require.NoError(t, err)
+	require.NoError(t, cm.AddClock(clk))
+	p := &ptpProcess{
+		ExecProcess: ExecProcess{configName: "ptp4l.0.config"}, nodeProfile: profile,
+		tBCAttributes: tBCProcessAttributes{trIfaceNames: []string{"tr0"}},
+		dn:            &Daemon{processManager: &ProcessManager{clockMgr: cm}},
+	}
+	policy, err := resolveSourceQualificationPolicy(profile)
+	require.NoError(t, err)
+	require.True(t, policy.applicable)
+	require.NotPanics(t, func() { err = p.configureSourceQualification(policy) })
+	require.NoError(t, err)
+	require.NotNil(t, p.sourceQualification, "qualification does not require source settings or HardwareConfig")
+	require.Nil(t, profile.PtpClockThreshold, "default resolution must not mutate the profile")
 }
 
 func TestSourceQualificationPropagatesPluginFailure(t *testing.T) {
@@ -232,8 +301,8 @@ func TestSourceQualificationPropagatesPluginFailure(t *testing.T) {
 	policy, err := resolveSourceQualificationPolicy(profile)
 	require.NoError(t, err)
 	require.NoError(t, p.configureSourceQualification(policy))
-	require.ErrorContains(t, p.sourceQualification.apply(true), "pin command failed")
-	require.ErrorContains(t, p.sourceQualification.apply(false), "pin command failed")
+	require.ErrorContains(t, p.applySourceCondition(true), "pin command failed")
+	require.ErrorContains(t, p.applySourceCondition(false), "pin command failed")
 }
 
 func TestSourceThresholdPassthrough(t *testing.T) {
@@ -252,6 +321,8 @@ func TestSourceThresholdPassthrough(t *testing.T) {
 func TestSourceQualificationParsedPipeline(t *testing.T) {
 	// The real metrics adapter uses shared metric/offset maps; keep this test
 	// sequential like the existing parser-to-daemon integration tests.
+	// Parsed role/servo lines must drive qualification and the matching hooks;
+	// unrelated log lines must not replay the last offset as a new sample.
 	InitializeOffsetMaps()
 	profile := &ptpv1.PtpProfile{Name: utils.ToPtr("qualified"), PtpSettings: map[string]string{"clockType": TBC},
 		PtpClockThreshold: &ptpv1.PtpClockThreshold{MaxOffsetThreshold: 100, PtpSourceQualifiedThreshold: utils.ToPtr(int64(20)), PtpSourceDisqualifiedThreshold: utils.ToPtr(int64(40)), PtpSourceQualifiedSamples: utils.ToPtr(int64(2))}}
@@ -277,20 +348,9 @@ func TestSourceQualificationParsedPipeline(t *testing.T) {
 	policy, err := resolveSourceQualificationPolicy(profile)
 	require.NoError(t, err)
 	require.NoError(t, p.configureSourceQualification(policy))
-	p.sourceQualification.ctx = startQualificationClock(t, cm)
-	updates := cm.StatsUpdatesCh()
-	qualified := false
+	startQualificationClock(t, cm, p)
 	readiness := func() bool {
-		// Consume pushed snapshots like ProcessManager. An unrelated log does
-		// not publish a sample, so retain the latest evaluated readiness.
-		for {
-			select {
-			case stats := <-updates:
-				qualified = stats.SourceQualified[p.configName]
-			default:
-				return qualified
-			}
-		}
+		return qualificationSnapshot(t, p, cm).SourceQualified[p.configName]
 	}
 	p.processOutput("ptp4l[4268779.809]: [ptp4l.0.config] port 1: UNCALIBRATED to SLAVE on MASTER_CLOCK_SELECTED")
 	line := "ptp4l[365195.391]: [ptp4l.0.config] master offset -10 s2 freq -3972 path delay 89"
@@ -304,58 +364,151 @@ func TestSourceQualificationParsedPipeline(t *testing.T) {
 	require.True(t, readiness(), "without a new snapshot, retain the last evaluated readiness")
 	p.processOutput("ptp4l[4268780.809]: [ptp4l.0.config] port 1: SLAVE to MASTER on ANNOUNCE_RECEIPT_TIMEOUT_EXPIRES")
 	require.False(t, readiness())
-	p.invalidateSourceQualification()
+	p.observeSource("", &event.PTPSourceObservation{SourceLost: true})
 	require.False(t, readiness())
 	require.Equal(t, []string{"tbc-ho-entry", "tbc-ho-exit", "tbc-ho-entry"}, hooks)
 	policy.config.UseS3 = true
 	require.ErrorContains(t, p.configureSourceQualification(policy), "requires HardwareConfig")
 }
 
+// attachQualificationClock connects a test process without reading a profile.
 func attachQualificationClock(t *testing.T, p *ptpProcess, policy utils.QualificationConfig) *clockmgr.ClockManager {
 	t.Helper()
 	cm := clockmgr.Init("test", p.eventCh, nil, nil, nil, nil)
 	clk, err := clock.NewTBC(p.configName, cm.GetUtcOffset, &pmc.MockClient{}, "ptp4.1.config")
 	require.NoError(t, err)
 	require.NoError(t, cm.AddClock(clk))
-	generation, err := cm.ConfigureSourceQualification(p.configName, p.tBCAttributes.trIfaceNames, policy)
+	generation, err := cm.ConfigureSourceQualification(p.configName, p.tBCAttributes.trIfaceNames, policy, p.applySourceCondition)
 	require.NoError(t, err)
-	p.sourceQualification.generation = generation
-	p.sourceQualification.ctx = startQualificationClock(t, cm)
+	p.sourceQualification = &sourceQualificationRuntime{generation: generation}
+	startQualificationClock(t, cm, p)
 	return cm
 }
 
-func startQualificationClock(t *testing.T, cm *clockmgr.ClockManager) context.Context {
+func sourceInputPlugin(apply func(bool) error) *plugin.PluginManager {
+	return &plugin.PluginManager{Plugins: map[string]*plugin.Plugin{
+		"source-input": {AfterRunPTPCommand: func(_ *interface{}, _ *ptpv1.PtpProfile, command string) error {
+			switch command {
+			case tbcHoldoverEntryHook:
+				return apply(false)
+			case tbcHoldoverExitHook:
+				return apply(true)
+			}
+			return nil
+		}},
+	}}
+}
+
+var qualificationTestBarriers sync.Map
+
+func qualificationTestBarrier(events chan event.Event) chan struct{} {
+	barrier, _ := qualificationTestBarriers.LoadOrStore(events, make(chan struct{}, 1))
+	return barrier.(chan struct{})
+}
+
+// startQualificationClock processes observations before signalling the test barrier.
+func startQualificationClock(t *testing.T, cm *clockmgr.ClockManager, p *ptpProcess) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { defer close(done); cm.ProcessEvents(ctx) }()
-	t.Cleanup(func() { cancel(); <-done })
-	return ctx
+	events := p.eventCh
+	barrier := qualificationTestBarrier(events)
+	pm := &ProcessManager{clockMgr: cm, process: []process.Process{p}}
+	if p.dn == nil {
+		p.dn = &Daemon{}
+	}
+	p.dn.processManager = pm
+	p.sourceQualification.ctx = ctx
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case ev, ok := <-events:
+				if !ok {
+					return
+				}
+				cm.ProcessEvent(ev)
+				if ev.Source == event.MONITORING {
+					select {
+					case barrier <- struct{}{}:
+					case <-ctx.Done():
+						return
+					}
+				}
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	t.Cleanup(func() { cancel(); <-done; qualificationTestBarriers.Delete(events) })
+	t.Cleanup(cm.GetClock(p.configName).(*clock.TBC).DrainSourceActions)
+}
+
+func waitForQualificationSnapshot(ctx context.Context, p *ptpProcess, cm *clockmgr.ClockManager) (process.EventStats, error) {
+	barrier := qualificationTestBarrier(p.eventCh)
+	select {
+	case p.eventCh <- event.Event{Source: event.MONITORING, CfgName: p.configName, Data: &event.PTPSourceObservation{}}:
+	case <-ctx.Done():
+		return process.EventStats{}, fmt.Errorf("send snapshot barrier: %w", ctx.Err())
+	}
+	select {
+	case <-barrier:
+	case <-ctx.Done():
+		return process.EventStats{}, fmt.Errorf("wait for snapshot barrier: %w", ctx.Err())
+	}
+	select {
+	case stats := <-cm.StatsUpdatesCh():
+		return stats, nil
+	case <-ctx.Done():
+		return process.EventStats{}, fmt.Errorf("wait for clock snapshot: %w", ctx.Err())
+	}
+}
+
+// qualificationSnapshot waits for both clock evaluation and queued input actions.
+func qualificationSnapshot(t *testing.T, p *ptpProcess, cm *clockmgr.ClockManager) process.EventStats {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	stats, err := waitForQualificationSnapshot(ctx, p, cm)
+	require.NoError(t, err)
+	cm.GetClock(p.configName).(*clock.TBC).WaitSourceActions()
+	return stats
 }
 
 func TestSourceQualificationHardwareDoesNotBlockEventPipeline(t *testing.T) {
-	in, out := make(chan event.Event, 20), make(chan event.Event, 20)
+	// The process and clock managers use separate channels; a blocked enable
+	// must not delay the scanner or a subsequent disqualification.
+	in := make(chan event.Event, 20)
+	out := make(chan event.Event, 20)
 	cm := clockmgr.Init("test", out, nil, nil, nil, nil)
 	clk, err := clock.NewTBC("ptp4l.0.config", cm.GetUtcOffset, &pmc.MockClient{}, "ptp4.1.config")
 	require.NoError(t, err)
 	require.NoError(t, cm.AddClock(clk))
-	generation, err := cm.ConfigureSourceQualification("ptp4l.0.config", []string{"tr0"}, utils.QualificationConfig{
-		QualifiedThreshold: 100, DisqualifiedThreshold: 200, QualifiedSamples: 1, DisqualifiedSamples: 1})
-	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(context.Background())
-	started, release, scanDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	started := make(chan struct{})
+	release := make(chan struct{})
+	scanDone := make(chan struct{})
+	calls := make(chan bool, 4)
 	var once sync.Once
 	finish := func() { once.Do(func() { close(release) }) }
 	p := &ptpProcess{ExecProcess: ExecProcess{name: event.Ptp4lProcessName, configName: "ptp4l.0.config", eventCh: in}, nodeProfile: &ptpv1.PtpProfile{},
-		sourceQualification: &sourceQualificationRuntime{generation: generation, ctx: ctx, apply: func(qualified bool) error {
+		sourceQualification: &sourceQualificationRuntime{ctx: ctx},
+		pm: sourceInputPlugin(func(qualified bool) error {
+			calls <- qualified
 			if qualified {
 				close(started)
 				<-release
 			}
 			return nil
-		}}}
-	pm := &ProcessManager{eventsIn: in, eventsOut: out, clockMgr: cm, statsIn: cm.StatsUpdatesCh()}
-	pmDone, cmDone := make(chan struct{}), make(chan struct{})
+		})}
+	generation, err := cm.ConfigureSourceQualification("ptp4l.0.config", []string{"tr0"}, utils.QualificationConfig{
+		QualifiedThreshold: 100, DisqualifiedThreshold: 200, QualifiedSamples: 1, DisqualifiedSamples: 1}, p.applySourceCondition)
+	require.NoError(t, err)
+	p.sourceQualification.generation = generation
+	pm := &ProcessManager{process: []process.Process{p}, eventsIn: in, eventsOut: out, clockMgr: cm, statsIn: cm.StatsUpdatesCh()}
+	p.dn = &Daemon{processManager: pm}
+	pmDone := make(chan struct{})
+	cmDone := make(chan struct{})
 	go func() { defer close(pmDone); pm.processEvents(ctx) }()
 	go func() { defer close(cmDone); cm.ProcessEvents(ctx) }()
 	t.Cleanup(func() { finish(); cancel(); <-scanDone; <-pmDone; <-cmDone })
@@ -369,20 +522,23 @@ func TestSourceQualificationHardwareDoesNotBlockEventPipeline(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("hardware action did not start")
 	}
-	// The scanner is held in hardware I/O. Other events and clock snapshots
-	// must still flow through both managers, without a second hardware worker.
-	reply := make(chan event.SourceQualification, 1)
-	in <- event.Event{Source: event.PTP4l, CfgName: p.configName, IFace: "tr0", Data: &event.PTPSourceObservation{
-		Generation: generation, ServoState: "s2", Offset: 9, Reply: reply}}
 	select {
-	case result := <-reply:
-		require.True(t, result.Qualified, "both managers must process observations while hardware I/O is blocked")
+	case <-scanDone:
 	case <-time.After(time.Second):
-		t.Fatal("hardware action blocked the event pipeline")
+		t.Fatal("scanner waited for the hardware action")
 	}
-	closed := make(chan struct{})
-	go func() { p.sourceQualification.close(); close(closed) }()
+	// Other observations must reach the clock while hardware is blocked.
+	in <- event.Event{Source: event.PTP4l, CfgName: p.configName, IFace: "tr0", Data: &event.PTPSourceObservation{
+		Generation: generation, ServoState: "s2", Offset: 250}}
+	require.Eventually(t, func() bool {
+		result, exists := cm.SourceQualification(p.configName)
+		return exists && !result.Qualified
+	}, time.Second, time.Millisecond, "hardware action blocked the event pipeline")
 	finish()
+	require.Eventually(t, func() bool { return len(calls) == 3 }, time.Second, time.Millisecond)
+	require.Equal(t, []bool{false, true, false}, []bool{<-calls, <-calls, <-calls})
+	closed := make(chan struct{})
+	go func() { cm.RemoveAllClocks(); close(closed) }()
 	select {
 	case <-closed:
 	case <-time.After(time.Second):
@@ -390,22 +546,24 @@ func TestSourceQualificationHardwareDoesNotBlockEventPipeline(t *testing.T) {
 	}
 }
 
-func TestSourceQualificationShutdownCancelsReplyWait(t *testing.T) {
+func TestSourceQualificationShutdownSkipsObservations(t *testing.T) {
+	// A cancelled publisher must return without queueing a source-loss event.
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	cancel()
 	p := &ptpProcess{ExecProcess: ExecProcess{eventCh: make(chan event.Event, 1)}, sourceQualification: &sourceQualificationRuntime{ctx: ctx}}
 	done := make(chan struct{})
 	go func() { p.observeSource("", &event.PTPSourceObservation{SourceLost: true}); close(done) }()
-	require.Eventually(t, func() bool { return len(p.eventCh) == 1 }, time.Second, time.Millisecond)
-	cancel()
 	select {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("scanner remained blocked after its consumer stopped")
 	}
+	require.Empty(t, p.eventCh)
 }
 
 func TestSourceQualificationDropsWhenEventChannelFull(t *testing.T) {
+	// Neither an unbuffered channel without a receiver nor a full buffer may
+	// block the producer or invoke hardware actions.
 	for _, tc := range []struct {
 		name     string
 		capacity int
@@ -414,7 +572,7 @@ func TestSourceQualificationDropsWhenEventChannelFull(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			applied := make(chan bool, 1)
 			p := &ptpProcess{ExecProcess: ExecProcess{name: event.Ptp4lProcessName, configName: "ptp4l.0.config", eventCh: make(chan event.Event, tc.capacity)},
-				sourceQualification: &sourceQualificationRuntime{ctx: ctx, apply: func(value bool) error { applied <- value; return nil }}}
+				sourceQualification: &sourceQualificationRuntime{ctx: ctx}, pm: sourceInputPlugin(func(value bool) error { applied <- value; return nil })}
 			if tc.capacity > 0 {
 				p.eventCh <- event.Event{}
 			}
@@ -432,7 +590,9 @@ func TestSourceQualificationDropsWhenEventChannelFull(t *testing.T) {
 	}
 }
 
-func TestSourceQualificationTransitionsWaitForDeliveryOrShutdown(t *testing.T) {
+func TestSourceQualificationTransitionsDropOnOverflow(t *testing.T) {
+	// Even one-shot port and loss transitions are dropped on overflow; later
+	// events must still be accepted without retrying the dropped transition.
 	for _, tc := range []struct {
 		name        string
 		observation event.PTPSourceObservation
@@ -441,59 +601,33 @@ func TestSourceQualificationTransitionsWaitForDeliveryOrShutdown(t *testing.T) {
 		{"port lost", event.PTPSourceObservation{PortRole: utils.ToPtr(parserconstants.PortRoleMaster)}},
 		{"source lost", event.PTPSourceObservation{SourceLost: true}},
 	} {
-		for _, outcome := range []string{"delivery", "shutdown"} {
-			t.Run(tc.name+"/"+outcome, func(t *testing.T) {
-				ctx, cancel := context.WithCancel(context.Background())
-				applied := make(chan bool, 1)
-				p := &ptpProcess{ExecProcess: ExecProcess{name: event.Ptp4lProcessName, configName: "ptp4l.0.config", eventCh: make(chan event.Event, 1)},
-					tBCAttributes: tBCProcessAttributes{lastReportedState: event.PTP_FREERUN},
-					sourceQualification: &sourceQualificationRuntime{ctx: ctx, generation: 7,
-						apply: func(value bool) error { applied <- value; return nil }}}
-				p.eventCh <- event.Event{CfgName: "pending"}
-				observation := tc.observation
-				done := make(chan struct{})
-				go func() {
-					if observation.SourceLost {
-						p.invalidateSourceQualification()
-					} else {
-						p.observeSource("tr0", &observation)
-					}
-					close(done)
-				}()
-				t.Cleanup(func() { cancel(); <-done })
-				select {
-				case <-done:
-					t.Fatal("critical transition was dropped while the event channel was full")
-				case <-time.After(20 * time.Millisecond):
-				}
-				if outcome == "shutdown" {
-					cancel()
-				} else {
-					require.Equal(t, "pending", (<-p.eventCh).CfgName)
-					select {
-					case ev := <-p.eventCh:
-						data := ev.Data.(*event.PTPSourceObservation)
-						require.Equal(t, observation.PortRole, data.PortRole)
-						require.Equal(t, observation.SourceLost, data.SourceLost)
-						require.Equal(t, uint64(7), data.Generation)
-						data.Reply <- event.SourceQualification{SourceType: event.PTP4l, IFace: "tr0", Generation: data.Generation}
-					case <-time.After(time.Second):
-						t.Fatal("critical transition was not delivered after capacity became available")
-					}
-				}
-				select {
-				case <-done:
-				case <-time.After(time.Second):
-					t.Fatal("source forwarding did not finish")
-				}
-				if outcome == "shutdown" {
-					require.Len(t, p.eventCh, 1)
-					require.Empty(t, applied)
-				} else {
-					require.Len(t, applied, 1)
-					require.False(t, <-applied)
-				}
-			})
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			applied := make(chan bool, 1)
+			p := &ptpProcess{ExecProcess: ExecProcess{name: event.Ptp4lProcessName, configName: "ptp4l.0.config", eventCh: make(chan event.Event, 1)},
+				tBCAttributes:       tBCProcessAttributes{lastReportedState: event.PTP_FREERUN},
+				sourceQualification: &sourceQualificationRuntime{ctx: ctx, generation: 7},
+				pm:                  sourceInputPlugin(func(value bool) error { applied <- value; return nil })}
+			p.eventCh <- event.Event{CfgName: "pending"}
+			observation := tc.observation
+			done := make(chan struct{})
+			go func() {
+				p.observeSource("tr0", &observation)
+				close(done)
+			}()
+			t.Cleanup(func() { cancel(); <-done })
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("critical transition blocked the scanner")
+			}
+			require.Equal(t, "pending", (<-p.eventCh).CfgName)
+			require.Empty(t, p.eventCh, "the overflowed transition must not be retried")
+			p.observeSource("tr0", &event.PTPSourceObservation{ServoState: "s2", Offset: 10})
+			data := (<-p.eventCh).Data.(*event.PTPSourceObservation)
+			require.Equal(t, uint64(7), data.Generation)
+			require.Equal(t, "s2", data.ServoState, "later events must still be delivered")
+			require.Empty(t, applied)
+		})
 	}
 }

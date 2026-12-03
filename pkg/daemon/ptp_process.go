@@ -13,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/golang/glog"
@@ -33,19 +32,24 @@ import (
 	ptpv1 "github.com/k8snetworkplumbingwg/ptp-operator/api/v1"
 )
 
+// T-BC processes may reset the same hardware pins during parallel shutdown.
+var tbcPinResetMu sync.Mutex
+
 // ExecProcess base Process for
 type ExecProcess struct {
-	name       string
-	configName string
-	configPath string
-	messageTag string
-	logFilters []*logfilter.LogFilter
-	eventCh    chan event.Event
-	stopCh     chan struct{}
-	conditions map[process.Action]process.Condition
-	state      process.State
-	wg         sync.WaitGroup
-	execMutex  sync.RWMutex
+	name              string
+	configName        string
+	configPath        string
+	messageTag        string
+	logFilters        []*logfilter.LogFilter
+	eventCh           chan event.Event
+	profileGeneration *event.ProfileGeneration
+	runDone           chan struct{}
+	stopCh            chan struct{}
+	conditions        map[process.Action]process.Condition
+	state             process.State
+	wg                sync.WaitGroup
+	execMutex         sync.RWMutex
 }
 
 // State returns the current process state of ExecProcess.
@@ -59,6 +63,11 @@ func (p *ExecProcess) setState(s process.State) {
 	p.execMutex.Lock()
 	p.state = s
 	p.execMutex.Unlock()
+}
+
+// MarkDead records a failed start without overriding a running or stopping process.
+func (p *ExecProcess) MarkDead() {
+	process.MarkDead(&p.execMutex, &p.state)
 }
 
 // Name returns the name of the ExecProcess.
@@ -204,7 +213,7 @@ func (p *ptpProcess) sendPtp4lOffsetEvent() {
 	avgOffset := int64(p.tBCAttributes.offsetEventWindow.Mean())
 	glog.Infof("PTP4l offset event: %d", avgOffset)
 	select {
-	case p.eventCh <- event.Event{
+	case p.eventCh <- p.profileGeneration.Stamp(event.Event{
 		Source:    event.PTP4l,
 		CfgName:   p.configName,
 		IFace:     p.tBCAttributes.activeTRPort(),
@@ -214,8 +223,9 @@ func (p *ptpProcess) sendPtp4lOffsetEvent() {
 			State:  p.tBCAttributes.lastReportedState,
 			Offset: avgOffset,
 		},
-	}:
+	}):
 	default:
+		glog.Errorf("PTP4L OFFSET EVENT CHANNEL FULL for %s: DROPPING offset %d", p.configName, avgOffset)
 	}
 }
 
@@ -298,7 +308,7 @@ func (p *ptpProcess) processTBCTransitionLegacy(output string, pm *plugin.Plugin
 			p.tBCAttributes.offsetFilter = utils.NewWindow(offsetFilterSize)
 		} else if strings.Contains(output, "to MASTER on ANNOUNCE_RECEIPT_TIMEOUT_EXPIRES") ||
 			strings.Contains(output, "SLAVE to") {
-			pm.AfterRunPTPCommand(p.nodeProfile, "tbc-ho-entry")
+			pm.AfterRunPTPCommand(p.nodeProfile, tbcHoldoverEntryHook)
 			p.tBCAttributes.lastReportedState = event.PTP_FREERUN
 			glog.Info("T-BC MOVE TO HOLDOVER")
 			p.sendPtp4lStateEvent()
@@ -308,7 +318,7 @@ func (p *ptpProcess) processTBCTransitionLegacy(output string, pm *plugin.Plugin
 	}
 
 	p.checkOffsetFilterAndTransition(func() {
-		pm.AfterRunPTPCommand(p.nodeProfile, "tbc-ho-exit")
+		pm.AfterRunPTPCommand(p.nodeProfile, tbcHoldoverExitHook)
 		p.sendPtp4lStateEvent()
 		// ts2phc start is now driven by conditions, not by explicit notification
 	})
@@ -319,6 +329,9 @@ func (p *ptpProcess) processTBCTransitionLegacy(output string, pm *plugin.Plugin
 // chronyd prefix, plugin processing, clock ID replacement, log filtering,
 // metrics extraction, TBC transition check, and HA failover.
 func (p *ptpProcess) processOutput(output string) string {
+	if !p.profileGeneration.Active() {
+		return output
+	}
 	if p.name == event.ChronydProcessName {
 		output = fmt.Sprintf("%s[%d]%s: %s", event.ChronydProcessName, p.cmd.Pid(), p.messageTag, output)
 	}
@@ -346,6 +359,7 @@ func (p *ptpProcess) scanOutput(cmdReader io.Reader) {
 }
 
 func (p *ptpProcess) Start(ctx context.Context) error {
+	// The process manager and process goroutines share lifecycle and command state.
 	p.execMutex.Lock()
 	st := p.state
 	switch st {
@@ -357,29 +371,49 @@ func (p *ptpProcess) Start(ctx context.Context) error {
 		p.execMutex.Unlock()
 		return fmt.Errorf("%s is stopping", p.name)
 	}
+	if p.runDone != nil {
+		select {
+		case <-p.runDone:
+		default:
+			done := p.runDone
+			p.execMutex.Unlock()
+			select {
+			case <-done:
+				return p.Start(ctx)
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		p.execMutex.Unlock()
+		return err
+	}
 	p.stopCh = make(chan struct{})
+	done := make(chan struct{})
+	p.runDone = done
 	if p.cmd != nil {
 		p.cmd = p.cmd.Clone()
 	}
 	p.state = process.Starting
 	p.execMutex.Unlock()
 
-	if q := p.sourceQualification; q != nil {
+	if qlf := p.sourceQualification; qlf != nil {
 		result, exists := p.dn.processManager.clockMgr.SourceQualification(p.configName)
 		if !exists {
 			p.setState(st)
+			close(done)
 			return fmt.Errorf("source qualification is not configured for %s", p.configName)
 		}
-		q.mu.Lock()
-		q.generation, q.ctx = result.Generation, ctx
-		q.mu.Unlock()
+		qlf.start(ctx, result.Generation)
 	}
-	go p.run()
+	go p.run(done)
 	return nil
 }
 
 // run starts the managed process, streams its output, and waits for it to exit
-func (p *ptpProcess) run() {
+func (p *ptpProcess) run(done chan struct{}) {
+	defer close(done) // completion includes scanners and the footer, not just cmd.Wait
 	defer p.runCleanup()
 
 	p.execMutex.RLock()
@@ -402,8 +436,9 @@ func (p *ptpProcess) run() {
 	cmd.RedirectStderrToStdout()
 
 	p.execMutex.Lock()
-	if p.state == process.Stopping {
+	if p.state == process.Stopping || !p.profileGeneration.Active() {
 		p.execMutex.Unlock()
+		_ = cmdReader.Close()
 		return
 	}
 	if err = cmd.Start(); err != nil {
@@ -415,7 +450,7 @@ func (p *ptpProcess) run() {
 	p.state = process.Running
 	p.execMutex.Unlock()
 	processStatus(p.name, p.messageTag, PtpProcessUp)
-	sendProcessStatusEvent(p.eventCh, event.EventSource(p.name), p.configName, p.clockType, "", PtpProcessUp)
+	sendProcessStatusEvent(p.profileGeneration, p.eventCh, event.EventSource(p.name), p.configName, p.clockType, "", PtpProcessUp)
 
 	if p.name == event.Ts2PhcProcessName {
 		p.resetPollCycle()
@@ -428,8 +463,13 @@ func (p *ptpProcess) run() {
 		glog.Errorf("CmdRun() error waiting for %s: %v", p.name, waitErr)
 	}
 
+	if p.sourceQualification != nil {
+		p.finishSourceRun()
+	}
 	if p.profileClockType() == TBC && p.name == event.Ptp4lProcessName {
+		tbcPinResetMu.Lock()
 		p.pm.AfterRunPTPCommand(p.nodeProfile, "reset-to-default")
+		tbcPinResetMu.Unlock()
 	}
 
 	// Wait for the scanner to complete
@@ -438,17 +478,21 @@ func (p *ptpProcess) run() {
 
 // runCleanup is the deferred teardown for run()
 func (p *ptpProcess) runCleanup() {
-	p.invalidateSourceQualification()
-
-	if p.State() == process.Stopping {
-		p.setState(process.Stopped)
+	p.execMutex.Lock()
+	stopped := p.state == process.Stopping || p.state == process.Stopped
+	if stopped {
+		p.state = process.Stopped
+	} else {
+		p.state = process.Dead
+	}
+	p.execMutex.Unlock()
+	if stopped {
 		glog.Infof("Process %s terminated", p.name)
 	} else {
-		p.setState(process.Dead)
 		glog.Infof("Process %s exited unexpectedly", p.name)
 	}
 	processStatus(p.name, p.messageTag, PtpProcessDown)
-	sendProcessStatusEvent(p.eventCh, event.EventSource(p.name), p.configName, p.clockType, "", PtpProcessDown)
+	sendProcessStatusEvent(p.profileGeneration, p.eventCh, event.EventSource(p.name), p.configName, p.clockType, "", PtpProcessDown)
 	p.updateGMStatusOnProcessDown(p.name)
 }
 
@@ -499,6 +543,9 @@ func (p *ptpProcess) Stop() error {
 	glog.Infof("stopping %s...", p.name)
 	p.execMutex.Lock()
 	st := p.state
+	if st == process.Dead {
+		p.state = process.Stopped
+	}
 	if st == process.Created || st == process.Stopping || st == process.Stopped || st == process.Dead {
 		p.execMutex.Unlock()
 		glog.Infof("%s is already stopped", p.name)
@@ -521,7 +568,7 @@ func (p *ptpProcess) Stop() error {
 	}
 	if cmd != nil {
 		glog.Infof("Sending TERM to (%s) PID: %d", p.name, cmd.Pid())
-		err := cmd.Signal(syscall.SIGTERM)
+		err := terminateChild(p.name, cmd)
 		if err != nil {
 			err = fmt.Errorf("failed to send SIGTERM to %s (%d): %v", p.name, cmd.Pid(), err)
 			glog.Error(err)
@@ -531,6 +578,16 @@ func (p *ptpProcess) Stop() error {
 		glog.Infof("not Sending TERM to (%s) which is nil", p.name)
 	}
 	return nil
+}
+
+// Wait joins the last run and its cleanup after start admission has closed.
+func (p *ptpProcess) Wait() {
+	p.execMutex.RLock()
+	done := p.runDone
+	p.execMutex.RUnlock()
+	if done != nil {
+		<-done
+	}
 }
 
 // func (p *ptpProcess) MonitorEvent(offset float64, clockState string) {
@@ -550,7 +607,7 @@ func (p *ptpProcess) processTs2PhcEvents(ptpOffset float64, source string, iface
 
 	if source == event.Ts2PhcProcessName { // for ts2phc send it to event to create metrics and events
 		select {
-		case p.eventCh <- event.Event{
+		case p.eventCh <- p.profileGeneration.Stamp(event.Event{
 			Source:     event.TS2PHC,
 			CfgName:    p.configName,
 			IFace:      iface,
@@ -563,7 +620,7 @@ func (p *ptpProcess) processTs2PhcEvents(ptpOffset float64, source string, iface
 				Offset:     ptpOffsetInt64,
 				NMEALocked: nmeaLocked,
 			},
-		}:
+		}):
 		default:
 		}
 	} else {
@@ -647,11 +704,11 @@ func (p *ptpProcess) updateGMStatusOnProcessDown(process string) {
 		// Reset the entire event subsystem
 		// (this nullifies the remaining pieces in the event data if ts2phc was killed during ptp profile change)
 		select {
-		case p.eventCh <- event.Event{
+		case p.eventCh <- p.profileGeneration.Stamp(event.Event{
 			Source:  event.TS2PHC,
 			CfgName: p.configName,
 			Reset:   true,
-		}:
+		}):
 		default:
 		}
 	}
@@ -752,7 +809,7 @@ func (p *ptpProcess) processSynceEvents(logEntry synce.LogEntry) {
 	if populated {
 		glog.Info(data)
 		select {
-		case p.eventCh <- event.Event{
+		case p.eventCh <- p.profileGeneration.Stamp(event.Event{
 			Source:     event.SYNCE,
 			CfgName:    p.configName,
 			IFace:      iface,
@@ -760,7 +817,7 @@ func (p *ptpProcess) processSynceEvents(logEntry synce.LogEntry) {
 			WriteToLog: true,
 			Reset:      false,
 			Data:       data,
-		}:
+		}):
 		default:
 		}
 	}
@@ -832,7 +889,7 @@ func (p *ptpProcess) sendPtp4lStateEvent() {
 	}
 	_ = clockID // Ensure linter sees the variable as used
 	select {
-	case p.eventCh <- event.Event{
+	case p.eventCh <- p.profileGeneration.Stamp(event.Event{
 		Source:    event.PTP4l,
 		CfgName:   p.configName,
 		IFace:     p.tBCAttributes.activeTRPort(),
@@ -844,7 +901,7 @@ func (p *ptpProcess) sendPtp4lStateEvent() {
 			SourceLost: p.tBCAttributes.lastReportedState != event.PTP_LOCKED,
 			ClockID:    clockID,
 		},
-	}:
+	}):
 	default:
 	}
 }
@@ -978,12 +1035,13 @@ func confFor(name string, profile *ptpv1.PtpProfile) *string {
 func newPtpProcess(name, configFile, configPath, socketPath, messageTag string, nodeProfile *ptpv1.PtpProfile, clockType event.ClockType, dn *Daemon) *ptpProcess {
 	return &ptpProcess{
 		ExecProcess: ExecProcess{
-			name:       name,
-			configName: configFile,
-			configPath: configPath,
-			messageTag: messageTag,
-			logFilters: logfilter.GetLogFilters(name, messageTag, nodeProfile.PtpSettings),
-			eventCh:    dn.processManager.eventsIn,
+			name:              name,
+			configName:        configFile,
+			configPath:        configPath,
+			messageTag:        messageTag,
+			logFilters:        logfilter.GetLogFilters(name, messageTag, nodeProfile.PtpSettings),
+			eventCh:           dn.processManager.eventsIn,
+			profileGeneration: dn.profileGeneration,
 		},
 		socketPath:        socketPath,
 		depProcess:        []process.Process{},
@@ -1119,12 +1177,10 @@ func NewPtp4lProcess(env ptpProcessEnv) (*ptpProcess, error) {
 		p.tBCAttributes.offsetEventWindow = utils.NewWindow(offsetEventWindowSize)
 		p.prepareTBCResources()
 	}
-	if policy.enabled {
+	if policy.applicable {
 		if err = p.configureSourceQualification(policy); err != nil {
 			return nil, err
 		}
-	} else if env.clockType == event.TBC {
-		glog.Infof("Source qualification profile=%s config=%s policy=legacy", getProfileName(env.nodeProfile), p.configName)
 	}
 	return p, nil
 }
@@ -1176,6 +1232,8 @@ func NewPhc2sysProcess(env ptpProcessEnv) (*ptpProcess, error) {
 				startCond,
 				process.OnPluginEvent{EventName: generic.GnssRecoveredEventName},
 			}}
+			// A crash must not wait for the one-time recovery event again.
+			p.conditions[process.ActionRecover] = process.Immediate{}
 			p.conditions[process.ActionStop] = process.OnPluginEvent{EventName: generic.GnssFailoverEventName}
 		}
 		p.conditions[process.ActionStart] = startCond
@@ -1184,65 +1242,27 @@ func NewPhc2sysProcess(env ptpProcessEnv) (*ptpProcess, error) {
 	return p, nil
 }
 
-func haPtp4lConfigs(topology *ProfileTopology) []string {
-	configs := []string{}
-	for _, profileName := range topology.haMemberNames() {
-		if runID, ok := topology.profileRunID[profileName]; ok {
-			configs = append(configs, getPtp4lConfig(runID))
-		}
-	}
-	return configs
-}
-
-// TODO: Add comment explaining the conditions and why we have them
+// phc2sysOffsetStartCondition gates phc2sys startup. T-BC is always
+// source-qualification enabled; T-GM has no qualification policy and instead
+// waits for its own ts2phc to lock with sub-second offsets. HA profiles are BC
+// clocks and never get here.
 func phc2sysOffsetStartCondition(env ptpProcessEnv) process.Condition {
-	policy, err := resolveSourceQualificationPolicy(env.nodeProfile)
-	if err != nil {
+	if _, err := resolveSourceQualificationPolicy(env.nodeProfile); err != nil {
 		glog.Errorf("phc2sys source policy: %v", err)
 		return process.Never{}
 	}
-	if policy.enabled {
-		return sourceQualifiedStartCondition(env)
-	}
-	base := process.OnStateAndOffsetForCount{
-		State:     event.PTP_LOCKED,
-		MaxOffset: 1e9,
-		Count:     3,
-	}
 	if env.clockType == event.GM || profileClockType(env.nodeProfile) == TGM {
-		base.Source = event.TS2PHC
 		cfgName := fmt.Sprintf("ts2phc.%d.config", env.runID)
-		base.ClockID = cfgName
-		base.ConfigName = cfgName
-		return base
+		return process.OnStateAndOffsetForCount{
+			ClockID:    cfgName,
+			ConfigName: cfgName,
+			Source:     event.TS2PHC,
+			State:      event.PTP_LOCKED,
+			MaxOffset:  1e9,
+			Count:      3,
+		}
 	}
-	base.Source = event.PTP4l
-
-	cfgs := haPtp4lConfigs(env.topology)
-	if len(cfgs) == 0 {
-		cfgName := fmt.Sprintf("ptp4l.%d.config", env.runID)
-		base.ClockID = cfgName
-		base.ConfigName = cfgName
-		return base
-	}
-	if len(cfgs) == 1 {
-		base.ClockID = cfgs[0]
-		base.ConfigName = cfgs[0]
-		return base
-	}
-
-	conds := make([]process.Condition, 0, len(cfgs))
-	for _, cfg := range cfgs {
-		conds = append(conds, process.OnStateAndOffsetForCount{
-			State:      base.State,
-			MaxOffset:  base.MaxOffset,
-			Count:      base.Count,
-			Source:     base.Source,
-			ClockID:    cfg,
-			ConfigName: cfg,
-		})
-	}
-	return process.Any{Conditions: conds}
+	return process.OnSourceQualified{ConfigName: getPtp4lConfig(env.runID)}
 }
 
 // shouldWaitForPhc2sys checks if ts2phc should wait for phc2sys based on profile configuration.
@@ -1313,56 +1333,25 @@ func NewTs2phcProcess(env ptpProcessEnv) (*ptpProcess, error) {
 	return p, nil
 }
 
-// TODO: Add comment explaining the conditions and why we have them
+// ts2phcConditionsForTBC gates T-BC ts2phc startup. T-BC is always
+// source-qualification enabled; when the profile configures phc2sys, ts2phc
+// also waits for the OS clock (already filtered by the configured phc2sys
+// thresholds) to report phc2sys LOCKED.
 func ts2phcConditionsForTBC(p *ptpProcess, env ptpProcessEnv) map[process.Action]process.Condition {
-	conditions := map[process.Action]process.Condition{}
-
-	// Wait for stable ptp4l offsets and, if configured, phc2sys LOCKED.
-	// OsClock already applies the configured phc2sys thresholds and sample count.
-	ptp4lConfigName := fmt.Sprintf("ptp4l.%d.config", env.runID)
-	offsetThreshold := int64(1e9) // nanoseconds (same as current default)
-	offsetSampleCount := 3        // same sample count as used currently
-
-	startConditions := []process.Condition{
-		&process.OnStateAndOffsetForCount{
-			ClockID:    ptp4lConfigName,
-			ConfigName: ptp4lConfigName,
-			Source:     event.PTP4l,
-			State:      event.PTP_LOCKED,
-			MaxOffset:  float64(offsetThreshold),
-			Count:      offsetSampleCount,
-		},
-	}
-	policy, err := resolveSourceQualificationPolicy(env.nodeProfile)
-	if err != nil {
+	if _, err := resolveSourceQualificationPolicy(env.nodeProfile); err != nil {
 		glog.Errorf("ts2phc source policy: %v", err)
 		return map[process.Action]process.Condition{process.ActionStart: process.Never{}}
 	}
-	if policy.enabled {
-		startConditions = []process.Condition{sourceQualifiedStartCondition(env)}
-	}
-
-	// Add phc2sys dependency only if phc2sys is configured
-	// p.haProfile is already set at this point from ApplyHaProfiles
+	cfgName := getPtp4lConfig(env.runID)
+	startConditions := []process.Condition{process.OnSourceQualified{ConfigName: cfgName}}
 	if shouldWaitForPhc2sys(env.nodeProfile, p.haProfile) {
-		cfgName := fmt.Sprintf("ptp4l.%d.config", env.runID)
-		if policy.enabled && len(listHAMemberProfiles(env.nodeProfile)) > 0 {
-			// Match NewPhc2sysProcess's message tag, not the presence of an
-			// unrelated HA group elsewhere in this node's topology.
-			cfgName = fmt.Sprintf("phc2sys.%d.config", env.runID)
-		} else if !policy.enabled && env.topology != nil && env.topology.haProfile != "" {
-			cfgName = fmt.Sprintf("phc2sys.%d.config", env.runID)
-		}
-
 		startConditions = append(startConditions, &process.OnProcessState{
 			ConfigName: cfgName,
 			Source:     string(event.PHC2SYS),
 			State:      event.PTP_LOCKED,
 		})
 	}
-
-	conditions[process.ActionStart] = &process.All{Conditions: startConditions}
-	return conditions
+	return map[process.Action]process.Condition{process.ActionStart: &process.All{Conditions: startConditions}}
 }
 
 // NewSyncEProcess creates a new synce process instance.

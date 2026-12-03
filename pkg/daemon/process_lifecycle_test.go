@@ -3,11 +3,15 @@ package daemon
 import (
 	"context"
 	"os"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/event"
+	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/plugin"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/process"
 	ptpv1 "github.com/k8snetworkplumbingwg/ptp-operator/api/v1"
 	"github.com/stretchr/testify/assert"
@@ -52,6 +56,65 @@ func (c *blockingStartCmd) Signal(sig os.Signal) error {
 }
 
 func (c *blockingStartCmd) Clone() ProcessCmd { return c }
+
+type stopSignalCmd struct {
+	*MockCmd
+	ignoreTerm bool
+	signals    chan os.Signal
+}
+
+func (c *stopSignalCmd) Clone() ProcessCmd { return c }
+
+func (c *stopSignalCmd) Signal(sig os.Signal) error {
+	select {
+	case <-c.waitCh:
+		return os.ErrProcessDone
+	default:
+	}
+	c.signals <- sig
+	if c.ignoreTerm && sig == syscall.SIGTERM {
+		return nil
+	}
+	return c.MockCmd.Signal(sig)
+}
+
+func TestPtpProcessStopEscalation(t *testing.T) {
+	for name, ignoreTerm := range map[string]bool{"graceful": false, "stubborn": true} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cmd := &stopSignalCmd{MockCmd: NewMockCmd(), ignoreTerm: ignoreTerm, signals: make(chan os.Signal, 2)}
+				defer cmd.MockCmd.Signal(syscall.SIGKILL)
+				events := make(chan event.Event, 2)
+				p := newTestPtpProcess(cmd, events)
+				require.NoError(t, p.Start(context.Background()))
+				waitProcessStatus(t, events, PtpProcessUp)
+
+				start := time.Now()
+				stopped := make(chan struct{})
+				go func() { stopAndWait(p); close(stopped) }()
+				require.Equal(t, syscall.SIGTERM, <-cmd.signals)
+				if ignoreTerm {
+					select {
+					case sig := <-cmd.signals:
+						require.Equal(t, syscall.SIGKILL, sig)
+					case <-time.After(3 * time.Second):
+						t.Fatal("child still running after stop grace period")
+					}
+				}
+				<-stopped
+				require.Equal(t, process.Stopped, p.State())
+				if ignoreTerm {
+					require.Equal(t, 2*time.Second, time.Since(start))
+				} else {
+					require.Zero(t, time.Since(start), "graceful exit should not wait for the timer")
+				}
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+				require.Empty(t, cmd.signals)
+			})
+		})
+	}
+}
 
 const (
 	ptp4lConfig = "ptp4l.0.config"
@@ -110,6 +173,94 @@ func TestPtpProcessStartGates(t *testing.T) {
 	err := p.Start(context.Background())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "is stopping")
+}
+
+func TestPtpProcessRetirementJoinsBlockedFooter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		events := make(chan event.Event, 1)
+		p := newTestPtpProcess(NewMockCmd(), events)
+		p.profileGeneration = &event.ProfileGeneration{GenerationID: 5, Context: ctx}
+		require.NoError(t, p.Start(ctx))
+		require.Equal(t, p.profileGeneration.ID(), (<-events).ProfileGenerationID)
+		events <- event.Event{} // full when the footer tries to send its down event
+		require.NoError(t, p.Stop())
+		synctest.Wait()
+		select {
+		case <-p.runDone:
+			t.Fatal("completion did not include the blocked footer")
+		default:
+		}
+		cancel()
+		<-p.runDone
+	})
+}
+
+// TestStopAndWaitJoinsChronyd covers a stop already in progress on the embedded ptpProcess.
+func TestStopAndWaitJoinsChronyd(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		exited := make(chan struct{})
+		p := &chronydProcess{ptpProcess: &ptpProcess{ExecProcess: ExecProcess{
+			name: event.ChronydProcessName, state: process.Stopping, runDone: exited,
+		}}}
+		done := make(chan struct{})
+		go func() { stopAndWait(p); close(done) }()
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("chronyd's run has not finished")
+		default:
+		}
+		close(exited)
+		<-done
+	})
+}
+
+// TestParallelPtpStopsSerializePinReset protects shared hardware hooks during retirement.
+func TestParallelPtpStopsSerializePinReset(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		generation := &event.ProfileGeneration{GenerationID: 1, Context: ctx}
+		calls, release := make(chan bool, 2), make(chan struct{})
+		finish := sync.OnceFunc(func() { close(release) })
+		defer finish()
+		plugins := &plugin.PluginManager{Plugins: map[string]*plugin.Plugin{
+			"pins": {AfterRunPTPCommand: func(_ *interface{}, _ *ptpv1.PtpProfile, _ string) error {
+				acquired := tbcPinResetMu.TryLock()
+				if acquired {
+					tbcPinResetMu.Unlock()
+				}
+				calls <- !acquired
+				<-release
+				return nil
+			}},
+		}}
+		events := make(chan event.Event, 4)
+		makeProcess := func(cfg string) (*ptpProcess, *stopSignalCmd) {
+			cmd := &stopSignalCmd{MockCmd: NewMockCmd(), signals: make(chan os.Signal, 2)}
+			p := newTestPtpProcess(cmd, events)
+			p.configName, p.profileGeneration, p.pm = cfg, generation, plugins
+			p.nodeProfile = &ptpv1.PtpProfile{PtpSettings: map[string]string{"clockType": TBC}}
+			require.NoError(t, p.Start(ctx))
+			return p, cmd
+		}
+		first, cmd1 := makeProcess("ptp4l.0.config")
+		second, cmd2 := makeProcess("ptp4l.1.config")
+		waitProcessStatus(t, events, PtpProcessUp)
+		waitProcessStatus(t, events, PtpProcessUp)
+		cancel()
+		pm := &ProcessManager{process: []process.Process{first, second}}
+		done := make(chan struct{})
+		go func() { pm.stopAllProcesses(); close(done) }()
+		require.Equal(t, syscall.SIGTERM, <-cmd1.signals)
+		require.Equal(t, syscall.SIGTERM, <-cmd2.signals, "both children must receive stop before either reset finishes")
+		require.True(t, <-calls, "the shared pin reset must hold the lock")
+		finish()
+		<-done
+		require.True(t, <-calls, "the second reset must also hold the lock")
+	})
 }
 
 func TestPtpProcessStartStopRestart(t *testing.T) {
@@ -203,6 +354,36 @@ func TestPtpProcessNilCmdDead(t *testing.T) {
 	waitProcessStatus(t, ch, PtpProcessDown)
 }
 
+// TestPtpProcessStopDeadPreservesStop ensures cleanup cannot undo an explicit stop.
+func TestPtpProcessStopDeadPreservesStop(t *testing.T) {
+	p := newTestPtpProcess(NewMockCmd(), nil)
+	p.state = process.Dead
+	require.NoError(t, p.Stop())
+	p.runCleanup()
+	require.Equal(t, process.Stopped, p.State())
+}
+
+func TestMarkDeadPreservesActiveProcesses(t *testing.T) {
+	for _, state := range []process.State{process.Created, process.Starting, process.Stopped, process.Dead, process.Running, process.Stopping} {
+		t.Run(state.String(), func(t *testing.T) {
+			procs := []process.Process{
+				&ptpProcess{ExecProcess: ExecProcess{state: state}},
+				&GPSD{state: state},
+				&GpsPipe{state: state},
+				&PMCProcess{processState: state},
+			}
+			want := process.Dead
+			if state == process.Running || state == process.Stopping {
+				want = state
+			}
+			for _, p := range procs {
+				p.MarkDead()
+				require.Equal(t, want, p.State())
+			}
+		})
+	}
+}
+
 func TestPtpProcessStopCreatedNoop(t *testing.T) {
 	p := newTestPtpProcess(NewMockCmd(), nil)
 	require.NoError(t, p.Stop())
@@ -246,6 +427,30 @@ func TestGpsdStartStopRestart(t *testing.T) {
 	}
 	require.NoError(t, g.Stop())
 	waitProcessState(t, g, process.Stopped)
+}
+
+func TestGpsdStopBlocksRestartUntilMonitorExits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, releaseMonitor := context.WithCancel(context.Background())
+		defer releaseMonitor()
+		events := make(chan event.Event, 2)
+		g := NewTestGpsdProcess("", "", "", events, NewMockCmd())
+		g.setState(process.Dead)         // Restart the child while reusing the existing monitor.
+		g.wg.Go(func() { <-ctx.Done() }) // Hold the monitor in cleanup.
+		require.NoError(t, g.Start(context.Background()))
+		waitProcessStatus(t, events, PtpProcessUp)
+
+		stopped := make(chan error, 1)
+		go func() { stopped <- g.Stop() }()
+		waitProcessStatus(t, events, PtpProcessDown)
+		synctest.Wait()
+		require.Equal(t, process.Stopping, g.State())
+		require.ErrorContains(t, g.Start(context.Background()), "is stopping")
+
+		releaseMonitor()
+		require.NoError(t, <-stopped)
+		require.Equal(t, process.Stopped, g.State())
+	})
 }
 
 func TestGpsdStartGates(t *testing.T) {

@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/clock"
@@ -19,6 +20,7 @@ import (
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/event"
 	ptpv1 "github.com/k8snetworkplumbingwg/ptp-operator/api/v1"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -182,11 +184,11 @@ func getTestData(source event.EventSource, pinType uint32) []DpllTestCase {
 }
 
 func TestDpllConfig_GNSS(t *testing.T) {
+	synctest.Test(t, testDpllConfigGNSS)
+}
+
+func testDpllConfigGNSS(t *testing.T) {
 	dpll.MockDpllReplies = make(chan *nl.DoDeviceGetReply, 1)
-	assert.True(t, dpll.MockDpllReplies != nil)
-	eChannel := make(chan event.Event, 10)
-	// event has to be running before dpll is started
-	eventProcessor := clockmgr.Init("node", eChannel, nil, nil, nil, nil)
 	eventChannel := make(chan event.Event, 10)
 	d := dpll.NewDpll(clockid, 10, 2, 5, "ens01",
 		[]event.EventSource{event.GNSS}, dpll.MOCK, map[string]map[string]string{}, 0, 0, 0,
@@ -197,12 +199,21 @@ func TestDpllConfig_GNSS(t *testing.T) {
 			GMThreshold:     config.Threshold{Max: 100}, // non-zero Max: isOffsetInRange now does abs(offset) < Max (strict)
 			InitialPTPState: event.PTP_FREERUN,
 		}, &ptpv1.PtpProfile{})
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go eventProcessor.ProcessEvents(ctx)
-
-	fmt.Println("starting Mock replies ")
+	nextSample := func(deadline <-chan time.Time) *event.DPLLData {
+		select {
+		case ev := <-eventChannel:
+			return ev.Data.(*event.DPLLData)
+		case <-deadline:
+			t.Fatal("timed out waiting for a DPLL sample")
+			return nil
+		}
+	}
 	for index, tt := range getTestData(event.GNSS, 2) {
+		// The ticker and timeout can both publish before the next notification.
+		synctest.Wait()
+		for len(eventChannel) > 0 {
+			<-eventChannel
+		}
 		d.SetSourceLost(tt.sourceLost)
 		d.SetPhaseOffset(tt.expectedPhaseOffset)
 		if index == 2 {
@@ -213,17 +224,17 @@ func TestDpllConfig_GNSS(t *testing.T) {
 			tt.expectedIntermediateState = event.PTP_HOLDOVER
 		}
 		dpll.MockDpllReplies <- tt.reply
-		time.Sleep(10 * time.Millisecond)
-		d.SetDependsOn([]event.EventSource{tt.source})
 		d.MonitorDpllMock()
-		time.Sleep(10 * time.Millisecond)
-		assert.Equal(t, tt.expectedIntermediateState, d.PTPState(), tt.desc)
-		time.Sleep(tt.sleep * time.Second)
-		assert.Equal(t, tt.expectedPhaseStatus, d.PhaseStatus(), tt.desc)
-		assert.Equal(t, tt.expectedFrequencyStatus, d.FrequencyStatus(), tt.desc)
-		assert.Equal(t, tt.expectedPhaseOffset/1000000, d.PhaseOffset(), tt.desc)
-		assert.Equal(t, tt.expectedState, d.PTPState(), tt.desc)
-		assert.Equal(t, tt.expectedInSpecState, d.InSpec())
+		deadline := time.After(5 * time.Second)
+		sample := nextSample(deadline)
+		require.Equal(t, tt.expectedIntermediateState, sample.State, tt.desc)
+		for sample.State != tt.expectedState || sample.OutOfSpec == tt.expectedInSpecState {
+			sample = nextSample(deadline)
+		}
+		assert.Equal(t, tt.expectedPhaseStatus, *sample.PhaseStatus, tt.desc)
+		assert.Equal(t, tt.expectedFrequencyStatus, *sample.FrequencyStatus, tt.desc)
+		assert.Equal(t, tt.expectedPhaseOffset/1000000, *sample.Offset, tt.desc)
+		assert.Equal(t, tt.expectedInSpecState, !sample.OutOfSpec)
 	}
 }
 

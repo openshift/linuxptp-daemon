@@ -189,6 +189,7 @@ func (r *CommandRunner) Run(cmd Command) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	defer finishIssuedCommand(cancel, processDone)
 
 	expectedResponses, indeterminate := ackBatchExpectation(commands)
 	responses, collectErr := collectAckResponses(ctx, subscription.Messages, processDone, expectedResponses, indeterminate)
@@ -207,6 +208,14 @@ func (r *CommandRunner) Run(cmd Command) (string, error) {
 		return strings.Join(lines, "\n"), nil
 	}
 	return "", nil
+}
+
+func finishIssuedCommand(cancel context.CancelFunc, done <-chan error) {
+	// The receiver response can arrive before the command child exits.
+	cancel()
+	if done != nil {
+		<-done
+	}
 }
 
 // runDirect executes a command whose output is read from its own process.
@@ -242,6 +251,7 @@ func (r *CommandRunner) Poll(cmd Command, responseType MessageType) (Message, er
 	if err != nil {
 		return Message{}, err
 	}
+	defer finishIssuedCommand(cancel, processDone)
 
 	for {
 		select {

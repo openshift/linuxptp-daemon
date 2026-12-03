@@ -40,7 +40,7 @@ var (
 func RunPMCExp(configFileName, cmdStr string, promptRE *regexp.Regexp) (result string, matches []string, err error) {
 	pmcCmd := pmcCmdConstPart + configFileName
 	glog.Infof("%s \"%s\"", pmcCmd, cmdStr)
-	e, r, err := expect.Spawn(pmcCmd, -1)
+	e, r, err := utils.SpawnExpect(pmcCmd, -1)
 	if err != nil {
 		return "", []string{}, err
 	}
@@ -62,7 +62,7 @@ func RunPMCExpGetGMSettings(configFileName string) (g protocol.GrandmasterSettin
 	cmdStr := cmdGetGMSettings
 	pmcCmd := pmcCmdConstPart + configFileName
 	glog.Infof("%s \"%s\"", pmcCmd, cmdStr)
-	e, r, err := expect.Spawn(pmcCmd, -1)
+	e, r, err := utils.SpawnExpect(pmcCmd, -1)
 	if err != nil {
 		return g, err
 	}
@@ -105,7 +105,7 @@ func RunPMCExpSetGMSettings(configFileName string, g protocol.GrandmasterSetting
 		cmdStr += strings.ReplaceAll(g.String(), "\n", " ")
 		pmcCmd := pmcCmdConstPart + configFileName
 		glog.Infof("RunPMCExpSetGMSettings: pmcCmd=%s, cmdStr=%s", pmcCmd, cmdStr)
-		exp, r, err = expect.Spawn(pmcCmd, -1)
+		exp, r, err = utils.SpawnExpect(pmcCmd, -1)
 		if err != nil {
 			glog.Errorf("RunPMCExpSetGMSettings: failed to spawn pmc: %v", err)
 			continue
@@ -136,7 +136,7 @@ func RunPMCExpGetParentDS(configFileName string, logOuput bool) (p protocol.Pare
 	if logOuput {
 		glog.Infof("%s \"%s\"", pmcCmd, cmdStr)
 	}
-	e, r, err := expect.Spawn(pmcCmd, -1)
+	e, r, err := utils.SpawnExpect(pmcCmd, -1)
 	if err != nil {
 		return p, err
 	}
@@ -170,7 +170,7 @@ func RunPMCExpGetExternalGMPropertiesNP(configFileName string) (egp protocol.Ext
 	cmdStr := cmdGetExternalGMPropertiesNP
 	pmcCmd := pmcCmdConstPart + configFileName
 	glog.Infof("%s \"%s\"", pmcCmd, cmdStr)
-	e, r, err := expect.Spawn(pmcCmd, -1)
+	e, r, err := utils.SpawnExpect(pmcCmd, -1)
 	if err != nil {
 		return
 	}
@@ -203,7 +203,7 @@ func RunPMCExpSetExternalGMPropertiesNP(configFileName string, egp protocol.Exte
 	pmcCmd := pmcCmdConstPart + configFileName
 	glog.Infof("Sending %s %s", pmcCmd, cmdStr)
 
-	e, r, err := expect.Spawn(pmcCmd, -1)
+	e, r, err := utils.SpawnExpect(pmcCmd, -1)
 	if err != nil {
 		return err
 	}
@@ -226,7 +226,7 @@ func RunPMCExpGetTimePropertiesDS(configFileName string) (tp protocol.TimeProper
 	cmdStr := cmdGetTimePropertiesDS
 	pmcCmd := pmcCmdConstPart + configFileName
 	glog.Infof("%s \"%s\"", pmcCmd, cmdStr)
-	e, r, err := expect.Spawn(pmcCmd, -1)
+	e, r, err := utils.SpawnExpect(pmcCmd, -1)
 	if err != nil {
 		return
 	}
@@ -257,7 +257,7 @@ func RunPMCExpGetCurrentDS(configFileName string) (cds protocol.CurrentDS, err e
 	cmdStr := cmdGetCurrentDS
 	pmcCmd := pmcCmdConstPart + configFileName
 	glog.Infof("%s \"%s\"", pmcCmd, cmdStr)
-	e, r, err := expect.Spawn(pmcCmd, -1)
+	e, r, err := utils.SpawnExpect(pmcCmd, -1)
 	if err != nil {
 		return
 	}
@@ -334,7 +334,7 @@ func RunPMCExpGetParentTimeAndCurrentDataSets(configFileName string) (results Pa
 	pmcCmd := pmcCmdConstPart + configFileName
 	glog.Infof("%s - running multiple commands", pmcCmd)
 
-	e, r, err := expect.Spawn(pmcCmd, -1)
+	e, r, err := utils.SpawnExpect(pmcCmd, -1)
 	if err != nil {
 		return results, err
 	}
@@ -371,7 +371,7 @@ func RunPMCExpGetTimeAndCurrentDataSets(configFileName string) (results ParentTi
 	pmcCmd := pmcCmdConstPart + configFileName
 	glog.Infof("%s - running multiple commands", pmcCmd)
 
-	e, r, err := expect.Spawn(pmcCmd, -1)
+	e, r, err := utils.SpawnExpect(pmcCmd, -1)
 	if err != nil {
 		return results, err
 	}
@@ -457,7 +457,7 @@ func getSubcribeEvents(exp *expect.GExpect) (*protocol.SubscribedEvents, error) 
 }
 
 // GetPMCMontior spawns and initializes a PMC monitoring process.
-func GetPMCMontior(configFileName string) (*expect.GExpect, <-chan error, error) {
+func GetPMCMontior(configFileName string, stop <-chan struct{}) (*expect.GExpect, <-chan error, error) {
 	timeout := time.After(10 * montiorStartTimeout)
 	var exp *expect.GExpect
 	var r <-chan error
@@ -468,11 +468,19 @@ func GetPMCMontior(configFileName string) (*expect.GExpect, <-chan error, error)
 			utils.CloseExpect(exp, r)
 			time.Sleep(monitorRetryInterval)
 		}
+		select {
+		case <-stop:
+			return nil, nil, fmt.Errorf("PMC monitor stopped during setup")
+		case <-timeout:
+			return nil, nil, fmt.Errorf("timed out waiting for pmc to start")
+		default:
+		}
 		cmd := pmcCmdConstPart + configFileName
 		glog.Errorf("Spawning process '%s' for monitoring pmc", cmd)
-		exp, r, err = expect.Spawn(cmd, monitorExpectTimeout)
+		exp, r, err = utils.SpawnExpect(cmd, monitorExpectTimeout)
 		if err != nil {
 			glog.Errorf("Failed to spawn moniotring pmc process")
+			time.Sleep(monitorRetryInterval)
 			continue
 		}
 		select {
