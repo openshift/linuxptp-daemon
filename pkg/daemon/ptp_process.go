@@ -95,7 +95,6 @@ type ptpProcess struct {
 	cmd                 ProcessCmd
 	socketPath          string
 	ifaces              config.IFaces
-	depProcess          []process.Process // these are list of dependent process which needs to be started/stopped if the parent process is starts/stops
 	nodeProfile         *ptpv1.PtpProfile
 	hasCollectedMetrics bool
 
@@ -123,10 +122,6 @@ func (p *ptpProcess) Profile() *ptpv1.PtpProfile {
 
 func (p *ptpProcess) ClockType() event.ClockType {
 	return p.clockType
-}
-
-func (p *ptpProcess) DependentProcesses() []process.Process {
-	return p.depProcess
 }
 
 // prepareTBCResources prepares cached resources for T-BC processing
@@ -1044,7 +1039,6 @@ func newPtpProcess(name, configFile, configPath, socketPath, messageTag string, 
 			profileGeneration: dn.profileGeneration,
 		},
 		socketPath:        socketPath,
-		depProcess:        []process.Process{},
 		nodeProfile:       nodeProfile,
 		clockType:         clockType,
 		ptpClockThreshold: getPTPThreshold(nodeProfile),

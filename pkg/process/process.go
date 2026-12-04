@@ -79,8 +79,7 @@ type Process interface {
 	MarkDead() // record a failed start unless the process is running or stopping
 	Conditions() map[Action]Condition
 	State() State
-	Profile() *ptpv1.PtpProfile    // Should go away
-	ClockType() event.ClockType    // Should go away
-	DependentProcesses() []Process // Should go away
+	Profile() *ptpv1.PtpProfile // Should go away
+	ClockType() event.ClockType // Should go away
 	SyncInitialState()
 }
