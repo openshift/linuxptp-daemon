@@ -564,6 +564,18 @@ func Test_applyProfile_TGM(t *testing.T) {
 	assert.Contains(t, ts2phcOpts, "--ts2phc.holdover", "ts2phc opts must include holdover timeout for T-GM")
 	assert.Contains(t, ts2phcOpts, "--servo_offset_threshold", "ts2phc opts must include servo offset threshold for T-GM")
 	assert.Contains(t, ts2phcOpts, "--servo_num_offset_values 10", "ts2phc opts must include servo num offset values for T-GM")
+	t.Run("DPLL setup failure leaves the process list unchanged", func(t *testing.T) {
+		for _, setting := range []string{"inSyncConditionThreshold", "inSyncConditionTimes"} {
+			t.Run(setting, func(t *testing.T) {
+				invalid := profile.DeepCopy()
+				invalid.PtpSettings[setting] = "invalid"
+				err := dn.createProcesses(1, invalid, &topology, event.GM, "", nil)
+				require.ErrorContains(t, err, "failed to parse "+setting)
+				assert.Len(t, dn.processManager.process, len(processNames))
+			})
+		}
+	})
+
 }
 
 func TestGetPTPClockId_ValidInput(t *testing.T) {
