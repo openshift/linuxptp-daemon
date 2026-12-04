@@ -1149,9 +1149,9 @@ func (dn *Daemon) createProcesses(runID int, nodeProfile *ptpv1.PtpProfile, topo
 
 			if clockType == event.GM {
 				// If a HardwareConfig defines a GNSS source, locate the serial port and any GNSS initialization commands.
-				gnssProcesses, err := dn.setupGPSDAndGPSPipe(nodeProfile, ts2phcProc)
-				if err != nil {
-					return err
+				gnssProcesses, gnssErr := dn.setupGPSDAndGPSPipe(nodeProfile, ts2phcProc)
+				if gnssErr != nil {
+					return gnssErr
 				}
 				dprocesses = append(dprocesses, gnssProcesses...)
 			}
