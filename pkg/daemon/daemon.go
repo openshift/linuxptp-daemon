@@ -663,14 +663,29 @@ func NewProfileTopology(nodeProfiles []ptpv1.PtpProfile) (ProfileTopology, error
 		}
 	}
 
+	// Drop HA member references whose profile is no longer applied instead of
+	// failing the whole apply. A member's PtpConfig can be emptied at runtime
+	// while the HA CR still lists it under haProfiles; aborting here would tear
+	// down every process and leave no profile active (OCPBUGS-149646). This
+	// mirrors assembleHAClock, which already skips absent members and composes
+	// the HA clock from the survivors.
 	seen := slices.Collect(maps.Keys(result.profileRunID))
-	for _, haMember := range result.haMembers {
-		var missing []string
-		if !slices.Contains(seen, haMember) {
-			missing = append(missing, haMember)
+	if len(result.haMembers) > 0 {
+		survivors := make([]string, 0, len(result.haMembers))
+		var dropped []string
+		for _, haMember := range result.haMembers {
+			if slices.Contains(seen, haMember) {
+				survivors = append(survivors, haMember)
+			} else {
+				dropped = append(dropped, haMember)
+			}
 		}
-		if len(missing) > 0 {
-			return ProfileTopology{}, fmt.Errorf("HA Profile %s is missing the following referenced profiles: %s", result.haProfile, strings.Join(missing, ", "))
+		if len(dropped) > 0 {
+			glog.Warningf("HA profile %s references member profiles not found in any applied PtpConfig; dropping them: %s", result.haProfile, strings.Join(dropped, ", "))
+		}
+		result.haMembers = survivors
+		if len(survivors) == 0 {
+			glog.Warningf("HA profile %s has no surviving member profiles; phc2sys for the HA profile will not start", result.haProfile)
 		}
 	}
 
@@ -929,7 +944,7 @@ func (dn *Daemon) applyNodePTPProfiles() (applyErr error) {
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	if topology.haProfile != "" {
+	if topology.haProfile != "" && len(topology.haMembers) > 0 {
 		if err = dn.assembleHAClock(topology.haProfile, topology.haMembers, &topology); err != nil {
 			return fmt.Errorf("failed to assemble HA clock for profile %s: %w", topology.haProfile, err)
 		}
