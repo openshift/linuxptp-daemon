@@ -569,13 +569,12 @@ func Test_applyProfile_TGM(t *testing.T) {
 			t.Run(setting, func(t *testing.T) {
 				invalid := profile.DeepCopy()
 				invalid.PtpSettings[setting] = "invalid"
-				err := dn.createProcesses(1, invalid, &topology, event.GM, "", nil)
-				require.ErrorContains(t, err, "failed to parse "+setting)
+				setupErr := dn.createProcesses(1, invalid, &topology, event.GM, "", nil)
+				require.ErrorContains(t, setupErr, "failed to parse "+setting)
 				assert.Len(t, dn.processManager.process, len(processNames))
 			})
 		}
 	})
-
 }
 
 func TestGetPTPClockId_ValidInput(t *testing.T) {
