@@ -1,6 +1,7 @@
 package clock
 
 import (
+	"math"
 	"time"
 
 	fbprotocol "github.com/facebook/time/ptp/protocol"
@@ -18,8 +19,8 @@ import (
 //
 // Unlike the T-BC, a BC/OC has a single input: the ptp4l servo offset on its
 // slave port. Its state machine is therefore:
-//   - offset within [Min, Max]                 -> LOCKED
-//   - offset outside [Min, Max]                -> FREERUN
+//   - abs(offset) below MaxOffsetThreshold     -> LOCKED
+//   - abs(offset) at/above MaxOffsetThreshold  -> FREERUN
 //   - slave port faulty (source lost) while LOCKED -> HOLDOVER (arm timer)
 //   - holdover timer expires while HOLDOVER    -> FREERUN
 //
@@ -144,7 +145,7 @@ func (c *BCClock) AddEvent(ev event.Event) SyncState {
 		}
 		// We have offset data again, so cancel the timer to enter freerun
 		c.cancelHoldoverTimer()
-		if isOffsetInRange(offset, c.threshold.MaxOffsetThreshold, c.threshold.MinOffsetThreshold) {
+		if isOffsetInRange(offset, c.threshold.MaxOffsetThreshold) {
 			c.syncState = event.PTP_LOCKED
 		} else {
 			c.syncState = event.PTP_FREERUN
@@ -277,9 +278,10 @@ func (c *BCClock) emitClockClass(clockClass fbprotocol.ClockClass) {
 }
 
 // isOffsetInRange reports whether the ptp4l servo offset is within the
-// configured LOCKED window: Min < offset < Max.
-func isOffsetInRange(offset, maxOffset, minOffset int64) bool {
-	return offset < maxOffset && offset > minOffset
+// configured LOCKED threshold: abs(offset) < MaxOffsetThreshold.
+// minOffsetThreshold is deprecated and ignored.
+func isOffsetInRange(offset, maxOffset int64) bool {
+	return math.Abs(float64(offset)) < float64(maxOffset)
 }
 
 // ptpOffset extracts the OFFSET value from PTP data, if present.
