@@ -703,7 +703,7 @@ func TestSlowStartupBuffersSourceRoles(t *testing.T) {
 		in, out := make(chan event.Event, 1000), make(chan event.Event, 1000)
 		pm := &ProcessManager{process: []process.Process{first, blocker}, eventsIn: in, eventsOut: out}
 		p := &ptpProcess{ExecProcess: ExecProcess{name: first.Name(), configName: first.ConfigName(), eventCh: in},
-			sourceQualification: &sourceQualificationRuntime{generation: 1}}
+			sourceQualification: &sourceQualificationRuntime{generation: 1}, tBCAttributes: tBCProcessAttributes{trIfaceNames: []string{"tr0"}}}
 		started := make(chan error, 1)
 		go func() { started <- pm.StartProcesses(ctx) }()
 		<-blocker.entered
@@ -739,7 +739,7 @@ func TestSlowEventTriggeredStartKeepsForwarding(t *testing.T) {
 		in, out := make(chan event.Event, 100), make(chan event.Event, 101)
 		pm := &ProcessManager{process: []process.Process{blocker}, eventsIn: in, eventsOut: out}
 		p := &ptpProcess{ExecProcess: ExecProcess{name: event.Ptp4lProcessName, configName: ptp4lConfig, eventCh: in},
-			sourceQualification: &sourceQualificationRuntime{generation: 1}}
+			sourceQualification: &sourceQualificationRuntime{generation: 1}, tBCAttributes: tBCProcessAttributes{trIfaceNames: []string{"tr0"}}}
 		pm.startEvents(ctx)
 		in <- event.PluginEvent("plugin", "ready")
 		<-out

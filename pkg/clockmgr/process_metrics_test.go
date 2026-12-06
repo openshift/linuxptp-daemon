@@ -115,7 +115,7 @@ func TestProcessClockStateMetrics(t *testing.T) {
 }
 
 func TestPTPSourceMetricsFollowSelectedPort(t *testing.T) {
-	// Switching ports retires the old state label and requires fresh samples.
+	// Switching ports retires the old state label without resetting qualification.
 	// Even an offset carrying the old interface must use the selected label.
 	cm, gauge := newProcessMetricManager(t, event.TBC)
 	cm.offsetMetric = prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "test_ptp_selected_source_offset_ns"},
@@ -134,7 +134,7 @@ func TestPTPSourceMetricsFollowSelectedPort(t *testing.T) {
 	requireGaugeValue(t, gauge, oldLabels, event.ClockStateLocked)
 	observe("tr1", event.PTPSourceObservation{PortRole: utils.ToPtr(parserconstants.PortRoleSlave)})
 	require.False(t, gauge.Delete(oldLabels), "the old source-state label must be retired")
-	requireGaugeValue(t, gauge, newLabels, event.ClockStateFreerun)
+	requireGaugeValue(t, gauge, newLabels, event.ClockStateLocked)
 	cm.ProcessEvent(event.Event{Source: event.PTP4l, CfgName: testClockmgrPtp4lConfig, IFace: "tr0",
 		Data: &event.OffsetData{Offset: 17}})
 	requireGaugeValue(t, cm.offsetMetric, prometheus.Labels{
@@ -143,6 +143,8 @@ func TestPTPSourceMetricsFollowSelectedPort(t *testing.T) {
 	observe("tr1", event.PTPSourceObservation{ServoState: "s2", Offset: 10})
 	requireGaugeValue(t, gauge, newLabels, event.ClockStateLocked)
 	observe("tr1", event.PTPSourceObservation{PortRole: utils.ToPtr(parserconstants.PortRoleMaster)})
+	requireGaugeValue(t, gauge, newLabels, event.ClockStateLocked)
+	observe("", event.PTPSourceObservation{SourceLost: true})
 	requireGaugeValue(t, gauge, newLabels, event.ClockStateFreerun)
 }
 

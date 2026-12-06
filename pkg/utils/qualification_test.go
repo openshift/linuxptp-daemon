@@ -224,3 +224,24 @@ func TestQualificationSourceIdentity(t *testing.T) {
 	require.False(t, s.Qualified())
 	require.Nil(t, s.Reset().Source, "the previous source must not leak into later resets")
 }
+
+func TestQualificationSwitchSource(t *testing.T) {
+	t.Parallel()
+	s, err := NewQualificationState(QualificationConfig{QualifiedThreshold: 100, DisqualifiedThreshold: 200, QualifiedSamples: 2, DisqualifiedSamples: 1})
+	require.NoError(t, err)
+	sample := QualificationSample{Source: testPortSource("tr0"), SourceAvailable: true, Offset: 10}
+	require.False(t, s.Evaluate(sample).Qualified)
+	require.True(t, s.Evaluate(sample).Qualified)
+
+	// Without SwitchSource a new port restarts qualification from scratch.
+	fresh := QualificationSample{Source: testPortSource("tr1"), SourceAvailable: true, Offset: 10}
+	require.False(t, s.Evaluate(fresh).Qualified)
+	require.True(t, s.Evaluate(fresh).Qualified)
+
+	// SwitchSource carries the qualified stream over to the new port.
+	s.SwitchSource(testPortSource("tr2"))
+	require.True(t, s.Qualified())
+	result := s.Evaluate(QualificationSample{Source: testPortSource("tr2"), SourceAvailable: true, Offset: 10})
+	require.True(t, result.Qualified)
+	require.False(t, result.Changed)
+}
