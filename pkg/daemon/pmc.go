@@ -105,11 +105,6 @@ func (pmc *PMCProcess) ClockType() event.ClockType {
 	return pmc.clockType
 }
 
-// DependentProcesses returns processes that depend on PMCProcess.
-func (pmc *PMCProcess) DependentProcesses() []process.Process {
-	return []process.Process{}
-}
-
 func (pmc *PMCProcess) setProcessState(s process.State) {
 	pmc.lock.Lock()
 	pmc.processState = s
