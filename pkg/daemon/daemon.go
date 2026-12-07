@@ -1180,7 +1180,9 @@ func (dn *Daemon) createProcesses(runID int, nodeProfile *ptpv1.PtpProfile, topo
 		}
 		printNodeProfile(nodeProfile)
 		dn.processManager.process = append(dn.processManager.process, dprocesses...)
-		glog.Infof("Added %s process to process manager for profile %s", pProcess, *nodeProfile.Name)
+		for _, proc := range dprocesses {
+			glog.Infof("Added process %s[%s] to process manager for profile %s", proc.Name(), proc.ConfigName(), *nodeProfile.Name)
+		}
 	}
 	return nil
 }
