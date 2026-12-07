@@ -571,6 +571,147 @@ func Test_applyProfile_DualNICBCHA_AllMembersRemoved(t *testing.T) {
 	assert.Contains(t, err.Error(), "no member clocks to compose")
 }
 
+// Test_applyProfile_DualNICBCHA_ReapplyTransitions drives the real production
+// apply path, applyNodePTPProfiles, across HA membership transitions to prove
+// OCPBUGS-149646 end-to-end. The helper-level tests above construct an
+// already-filtered topology and call assembleHAClock directly, or assert a copy
+// of the guard condition; they would still pass if applyNodePTPProfiles stopped
+// using the guard, failed during retirement/re-apply, or never produced the HA
+// metric. This test instead exercises the guard at its real call site
+// (daemon.go: "topology.haProfile != \"\" && len(topology.haMembers) > 0") and the
+// retirement/re-apply transition between successive applies, asserting apply
+// success, process/clock creation, and the openshift_ptp_ha_profile_status metric
+// (the symptom of the bug: the surviving member must be elected active).
+//
+// StartProcesses execs ptp4l/phc2sys asynchronously; those binaries are absent in
+// the unit-test environment, so the processes are created/registered but never
+// reach Running. This test therefore asserts process/clock creation, not run state.
+func Test_applyProfile_DualNICBCHA_ReapplyTransitions(t *testing.T) {
+	ct := NewCondiitonsTester(t, event.BC)
+	configDir := configPrefix
+
+	// The HA profile-status gauge is wired by NewLinuxPTP in production; wire it
+	// here so the composite clock built by the real apply path reports through it.
+	// clockmgr's node name is "test-node" (see NewCondiitonsTester).
+	const nodeName = "test-node"
+	PTPHAMetrics.Reset()
+	t.Cleanup(PTPHAMetrics.Reset)
+	ct.pm.clockMgr.SetHAMetric(PTPHAMetrics)
+
+	dn := NewDaemonForTests(&ReadyTracker{}, ct.pm)
+	t.Cleanup(dn.cancel)
+	dn.ptpUpdate = &LinuxPTPConfUpdate{}
+	dn.hwconfigs = &[]ptpv1.HwConfig{}
+	dn.refreshNodePtpDevice = new(bool)
+	dn.interfaceResolver = network.NewInterfaceResolverWithInterfaces(nil)
+
+	bc1Conf := "[global]\n[ens1f0]\nmasterOnly 0\n[ens1f1]\nmasterOnly 1\n"
+	bc2Conf := "[global]\n[ens2f0]\nmasterOnly 0\n[ens2f1]\nmasterOnly 1\n"
+	ocConf := "[global]\n[ens3f0]\nmasterOnly 0\n"
+	bcOpts := "-m"
+	noPtp4l := ""
+	phc2sysOpts := "-a -r -m -l 7 -n 24 "
+	bc1 := ptpv1.PtpProfile{Name: stringPointer("bc1"), Ptp4lConf: &bc1Conf, Ptp4lOpts: &bcOpts, PtpSettings: map[string]string{"unitTest": configDir}}
+	bc2 := ptpv1.PtpProfile{Name: stringPointer("bc2"), Ptp4lConf: &bc2Conf, Ptp4lOpts: &bcOpts, PtpSettings: map[string]string{"unitTest": configDir}}
+	oc1 := ptpv1.PtpProfile{Name: stringPointer("oc1"), Ptp4lConf: &ocConf, Ptp4lOpts: &bcOpts, PtpSettings: map[string]string{"unitTest": configDir}}
+	ha := ptpv1.PtpProfile{Name: stringPointer("ha"), Ptp4lOpts: &noPtp4l, Phc2sysOpts: &phc2sysOpts,
+		PtpSettings: map[string]string{"unitTest": configDir, PTP_HA_IDENTIFIER: "bc1,bc2"}}
+
+	// apply runs the real production apply path (which re-snapshots and re-applies
+	// the profile set, retiring the previous generation first). profilesSnapshot
+	// deep-copies, so the source profiles are safe to reuse across applies.
+	apply := func(profiles ...ptpv1.PtpProfile) {
+		t.Helper()
+		dn.ptpUpdate.NodeProfiles = profiles
+		require.NoError(t, dn.applyNodePTPProfiles(), "apply must succeed, not abort")
+	}
+
+	// cfgName returns the config name of the process created for profileName, or ""
+	// if no such process was created by the last apply.
+	cfgName := func(procName, profileName string) string {
+		for _, p := range ct.pm.process {
+			if p.Name() == procName && p.Profile() != nil && p.Profile().Name != nil && *p.Profile().Name == profileName {
+				return p.ConfigName()
+			}
+		}
+		return ""
+	}
+
+	// electActive reproduces phc2sys selecting a member as the active system-clock
+	// source: a member ptp4l offset first teaches the HA clock the member's
+	// interface, then a phc2sys source selection marks it active, driving
+	// openshift_ptp_ha_profile_status. Events are stamped with the current
+	// generation so clockmgr accepts them.
+	electActive := func(memberProfile, iface string) {
+		t.Helper()
+		memberCfg := cfgName(event.Ptp4lProcessName, memberProfile)
+		require.NotEmpty(t, memberCfg, "member %s must have a ptp4l process to elect", memberProfile)
+		haCfg := cfgName(event.Phc2SysProcessName, "ha")
+		require.NotEmpty(t, haCfg, "HA phc2sys process must exist to select a source")
+		gen := dn.profileGeneration
+		// Clear stale series so the gauge reflects only this selection.
+		PTPHAMetrics.Reset()
+		ct.pm.clockMgr.ProcessEvent(gen.Stamp(event.Event{
+			Source: event.PTP4l, CfgName: memberCfg, IFace: iface, ClockType: event.BC,
+			Data: &event.OffsetData{Offset: 10},
+		}))
+		ct.pm.clockMgr.ProcessEvent(gen.Stamp(event.Event{
+			Source: event.PHC2SYS, CfgName: haCfg,
+			Data: &event.SelectedSourceData{IFace: iface},
+		}))
+	}
+
+	haStatus := func(profile string) float64 {
+		return testutil.ToFloat64(PTPHAMetrics.WithLabelValues(event.Phc2SysProcessName, nodeName, profile))
+	}
+
+	// Phase 1: two healthy members. The HA clock is composed from both, each member
+	// has a ptp4l process, and phc2sys can elect bc1 the active member.
+	apply(bc1, bc2, ha)
+	haClk := ct.pm.clockMgr.GetClock(cfgName(event.Phc2SysProcessName, "ha"))
+	require.NotNil(t, haClk, "HA clock must be assembled from two members")
+	assert.Equal(t, event.HA, haClk.ClockType())
+	bc1Cfg := cfgName(event.Ptp4lProcessName, "bc1")
+	bc2Cfg := cfgName(event.Ptp4lProcessName, "bc2")
+	require.NotEmpty(t, bc1Cfg, "bc1 ptp4l process must be created")
+	require.NotEmpty(t, bc2Cfg, "bc2 ptp4l process must be created")
+	assert.Contains(t, haClk.ConfigNames(), bc1Cfg, "HA clock must compose member bc1")
+	assert.Contains(t, haClk.ConfigNames(), bc2Cfg, "HA clock must compose member bc2")
+	electActive("bc1", "ens1f0")
+	assert.Equal(t, float64(1), haStatus("bc1"), "bc1 must be the active HA member")
+	assert.Equal(t, float64(0), haStatus("bc2"), "bc2 must be inactive while bc1 is active")
+
+	// Phase 2 (2->1, the OCPBUGS-149646 scenario): the active member bc1's PtpConfig
+	// is emptied at runtime while the HA CR still lists it. The re-apply must drop
+	// bc1, re-compose the HA clock from bc2, and let phc2sys elect bc2 active -
+	// instead of aborting the apply and leaving the HA profile status never active.
+	apply(bc2, ha)
+	haClk = ct.pm.clockMgr.GetClock(cfgName(event.Phc2SysProcessName, "ha"))
+	require.NotNil(t, haClk, "HA clock must survive with the remaining member")
+	assert.Empty(t, cfgName(event.Ptp4lProcessName, "bc1"), "removed member bc1 must have no process")
+	survivorCfg := cfgName(event.Ptp4lProcessName, "bc2")
+	require.NotEmpty(t, survivorCfg, "survivor bc2 must still have a ptp4l process")
+	assert.Contains(t, haClk.ConfigNames(), survivorCfg, "HA clock must now compose only the survivor bc2")
+	electActive("bc2", "ens2f0")
+	assert.Equal(t, float64(1), haStatus("bc2"), "survivor bc2 must be elected active after bc1 is removed (OCPBUGS-149646)")
+	assert.Equal(t, float64(0), haStatus("bc1"), "removed member bc1 must not be reported active")
+
+	// Phase 3 (2->0): re-establish both members, then remove both in a single
+	// transition while an unrelated standalone profile stays configured. The guard
+	// must skip HA assembly non-fatally: the apply still succeeds, no HA phc2sys is
+	// created, and the standalone profile remains configured and running.
+	apply(bc1, bc2, ha)
+	require.NotNil(t, ct.pm.clockMgr.GetClock(cfgName(event.Phc2SysProcessName, "ha")), "two members must re-establish the HA clock")
+
+	apply(oc1, ha)
+	assert.Empty(t, cfgName(event.Phc2SysProcessName, "ha"), "HA phc2sys must not start when all members are gone")
+	assert.Empty(t, cfgName(event.Ptp4lProcessName, "bc1"), "no process for removed member bc1")
+	assert.Empty(t, cfgName(event.Ptp4lProcessName, "bc2"), "no process for removed member bc2")
+	ocCfg := cfgName(event.Ptp4lProcessName, "oc1")
+	require.NotEmpty(t, ocCfg, "unrelated standalone profile must remain configured")
+	assert.NotNil(t, ct.pm.clockMgr.GetClock(ocCfg), "standalone clock must be registered despite the HA profile losing all members")
+}
+
 func Test_applyProfile_TGM(t *testing.T) {
 	defer clean(t)
 	mkPath(t)
