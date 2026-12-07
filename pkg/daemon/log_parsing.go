@@ -110,8 +110,13 @@ func processParsedMetrics(process *ptpProcess, ptpMetrics *parser.Metrics) {
 
 	// Update clock state metrics if available. BC/OC clock_state is owned by the
 	// BCClock state machine (emitted from clockmgr as process="ptp4l"), so the
-	// log parser must not also emit it here.
-	if masterIfaceResolved && ptpMetrics.ClockState != "" && process.clockType != event.BC && process.clockType != event.OC &&
+	// log parser must not also emit it here. The HA phc2sys (clockType SysClock)
+	// is likewise owned by clockmgr, which mirrors the composite/E3 state to the
+	// CLOCK_REALTIME gauge (see emitOSClockState); excluding it here keeps clockmgr
+	// the single writer so the gauge does not go stale when phc2sys stops logging
+	// samples on HA dual-down.
+	if masterIfaceResolved && ptpMetrics.ClockState != "" &&
+		process.clockType != event.BC && process.clockType != event.OC && process.clockType != event.SysClock &&
 		process.sourceQualification == nil {
 		updateClockStateMetrics(process.name, iface, string(ptpMetrics.ClockState), ptpMetrics.ServoState)
 	}
