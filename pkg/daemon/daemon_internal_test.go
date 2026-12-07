@@ -406,10 +406,9 @@ func Test_applyProfile_TBC(t *testing.T) {
 			actualProcesses = append(actualProcesses, p.Name())
 			if p.Name() == event.Phc2SysProcessName {
 				cond := process.GetCondition(p, process.ActionStart, process.Immediate{})
-				offsetCond, ok := cond.(process.OnStateAndOffsetForCount)
-				assert.True(t, ok, "T-BC phc2sys must wait on ptp4l lock/offset, got %s", cond)
-				assert.Equal(t, event.PTP4l, offsetCond.Source)
-				assert.True(t, strings.HasPrefix(offsetCond.ConfigName, "ptp4l."), offsetCond.ConfigName)
+				sourceCond, ok := cond.(process.OnSourceQualified)
+				assert.True(t, ok, "T-BC phc2sys must wait on source qualification, got %s", cond)
+				assert.True(t, strings.HasPrefix(sourceCond.ConfigName, "ptp4l."), sourceCond.ConfigName)
 			}
 			if p.Name() == event.Ts2PhcProcessName {
 				cond := process.GetCondition(p, process.ActionStart, process.Immediate{})
@@ -874,6 +873,8 @@ func TestNewProfileTopology(t *testing.T) {
 		assert.True(t, topology.isHAProfile("ha"))
 		assert.True(t, topology.isHAMember("bc1"))
 		assert.True(t, topology.isHAMember("bc2"))
+		assert.Same(t, &profiles[0], topology.findProfile("bc1"), "lookup must see changes to the original profile entry")
+		assert.Nil(t, topology.findProfile("missing"))
 	})
 	t.Run("HA profile referencing a missing member fails", func(t *testing.T) {
 		profiles := []ptpv1.PtpProfile{
@@ -2541,6 +2542,17 @@ func TestReady_StoppedProcessReportsNotReady(t *testing.T) {
 	assert.False(t, ok)
 	assert.Contains(t, msg, "Stopped")
 	assert.Contains(t, msg, event.Phc2SysProcessName)
+}
+
+func TestReady_DeadProcessReportsNotReady(t *testing.T) {
+	for _, delayed := range []bool{false, true} {
+		p := readyProc(event.Phc2SysProcessName, false, true, delayed)
+		p.state = process.Dead
+		rt := makeReadyTracker(asProcesses(readyProc(event.Ptp4lProcessName, false, true, false), p))
+		ok, msg := rt.Ready()
+		assert.False(t, ok)
+		assert.Contains(t, msg, event.Phc2SysProcessName)
+	}
 }
 
 func TestReady_DelayedPhc2sysNotReportedAsStopped(t *testing.T) {

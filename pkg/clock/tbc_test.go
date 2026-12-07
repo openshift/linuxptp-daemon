@@ -10,6 +10,7 @@ import (
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/event"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/ipc"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/leap"
+	parserconstants "github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/parser/constants"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/pmc"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/protocol"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/utils"
@@ -213,11 +214,8 @@ func TestUpdateTSCState(t *testing.T) {
 		bc.syncState.ClockClass = protocol.ClockClassFreerun
 		return bc
 	}
-	lock := func(bc *TBC) SyncState {
-		bc.AddEvent(makeTBCEvent(event.DPLL, event.PTP_LOCKED, 10, false))
-		bc.AddEvent(makeTBCEvent(event.Ptp4lProcessName, event.PTP_LOCKED, 10, false))
-		fillBCDataWindows(bc, 10)
-		bc.AddEvent(makeTBCEvent(event.DPLL, event.PTP_LOCKED, 10, false))
+	lock := func(t *testing.T, bc *TBC) SyncState {
+		lockTBCClock(t, bc)
 		return bc.AddEvent(event.Event{Source: event.PMC, Data: &event.ParentDSData{ParentDataSet: protocol.ParentDataSet{GrandmasterClockClass: 6}}})
 	}
 
@@ -228,21 +226,21 @@ func TestUpdateTSCState(t *testing.T) {
 		assert.Equal(t, fbprotocol.ClockClassSlaveOnly, state.ClockClass)
 	})
 	t.Run("FREERUN to LOCKED", func(t *testing.T) {
-		state := lock(newClock(t))
+		state := lock(t, newClock(t))
 		assert.Equal(t, event.PTP_LOCKED, state.State)
 		assert.Equal(t, fbprotocol.ClockClassSlaveOnly, state.ClockClass)
 	})
 	t.Run("LOCKED to HOLDOVER", func(t *testing.T) {
 		bc := newClock(t)
-		require.Equal(t, event.PTP_LOCKED, lock(bc).State)
-		state := bc.AddEvent(makeTBCEvent(event.Ptp4lProcessName, event.PTP_FREERUN, 10, true))
+		require.Equal(t, event.PTP_LOCKED, lock(t, bc).State)
+		state := observeTBCSource(bc, event.PTPSourceObservation{SourceLost: true})
 		assert.Equal(t, event.PTP_HOLDOVER, state.State)
 		assert.Equal(t, fbprotocol.ClockClassSlaveOnly, state.ClockClass)
 	})
 	t.Run("HOLDOVER in-spec to out-of-spec", func(t *testing.T) {
 		bc := newClock(t)
-		require.Equal(t, event.PTP_LOCKED, lock(bc).State)
-		holdover := bc.AddEvent(makeTBCEvent(event.Ptp4lProcessName, event.PTP_FREERUN, 10, true))
+		require.Equal(t, event.PTP_LOCKED, lock(t, bc).State)
+		holdover := observeTBCSource(bc, event.PTPSourceObservation{SourceLost: true})
 		require.Equal(t, event.PTP_HOLDOVER, holdover.State)
 		require.Equal(t, fbprotocol.ClockClassSlaveOnly, holdover.ClockClass)
 		fillBCDataWindows(bc, 600)
@@ -266,14 +264,9 @@ func TestAnnounceLocalData_Freerun_SetsGMSettingsAndEGP(t *testing.T) {
 		ClockClass: protocol.ClockClassFreerun,
 	}
 
-	bc.announceLocalData(cfgName)
+	bc.announceLocalData()
 
-	// 3 async goroutines: 1 EGP + 2 GM settings
-	if !assert.Eventually(t, func() bool {
-		return len(mock.SnapshotSetCalls()) >= 3
-	}, 1*time.Second, 10*time.Millisecond) {
-		return
-	}
+	bc.WaitPMC()
 
 	egpCalls := filterSetCalls(mock.SnapshotSetCalls(), "SetExternalGMPropertiesNP")
 	if !assert.Len(t, egpCalls, 1) {
@@ -284,13 +277,8 @@ func TestAnnounceLocalData_Freerun_SetsGMSettingsAndEGP(t *testing.T) {
 	assert.Equal(t, uint16(0), egpCalls[0].ExternalGMPropertiesNP.StepsRemoved)
 
 	gmCalls := filterSetCalls(mock.SnapshotSetCalls(), "SetGMSettings")
-	if !assert.Len(t, gmCalls, 2) {
-		return
-	}
-
-	configs := []string{gmCalls[0].CfgName, gmCalls[1].CfgName}
-	assert.Contains(t, configs, testControlledCfg)
-	assert.Contains(t, configs, cfgName)
+	require.Len(t, gmCalls, 1)
+	assert.Equal(t, testControlledCfg, gmCalls[0].CfgName)
 
 	for _, call := range gmCalls {
 		gs := call.GMSettings
@@ -308,7 +296,6 @@ func TestAnnounceLocalData_Freerun_SetsGMSettingsAndEGP(t *testing.T) {
 func TestAnnounceLocalData_Holdover135_SetsTimeProperties(t *testing.T) {
 	mock := &pmc.MockClient{}
 	bc := newPMCTestTBCClock(mock)
-	cfgName := testCfgName
 	bc.leadingClockData.clockID = "aabbcc.fffe.ddeeff"
 	bc.controlledPortsConfig = testControlledCfg
 	bc.leadingClockData.downstreamTimeProperties = &protocol.TimePropertiesDS{
@@ -321,18 +308,13 @@ func TestAnnounceLocalData_Holdover135_SetsTimeProperties(t *testing.T) {
 		ClockClass: fbprotocol.ClockClass(135),
 	}
 
-	bc.announceLocalData(cfgName)
+	bc.announceLocalData()
 
-	if !assert.Eventually(t, func() bool {
-		return len(filterSetCalls(mock.SnapshotSetCalls(), "SetGMSettings")) >= 2
-	}, 1*time.Second, 10*time.Millisecond) {
-		return
-	}
+	bc.WaitPMC()
 
 	gmCalls := filterSetCalls(mock.SnapshotSetCalls(), "SetGMSettings")
-	if !assert.Len(t, gmCalls, 2) {
-		return
-	}
+	require.Len(t, gmCalls, 1)
+	assert.Equal(t, testControlledCfg, gmCalls[0].CfgName)
 
 	for _, call := range gmCalls {
 		gs := call.GMSettings
@@ -351,7 +333,6 @@ func TestAnnounceLocalData_Holdover135_SetsTimeProperties(t *testing.T) {
 func TestAnnounceLocalData_Holdover165_NotTimeTraceable(t *testing.T) {
 	mock := &pmc.MockClient{}
 	bc := newPMCTestTBCClock(mock)
-	cfgName := testCfgName
 	bc.leadingClockData.clockID = "aabbcc.fffe.ddeeff"
 	bc.controlledPortsConfig = testControlledCfg
 	bc.leadingClockData.downstreamTimeProperties = &protocol.TimePropertiesDS{
@@ -362,18 +343,13 @@ func TestAnnounceLocalData_Holdover165_NotTimeTraceable(t *testing.T) {
 		ClockClass: fbprotocol.ClockClass(165),
 	}
 
-	bc.announceLocalData(cfgName)
+	bc.announceLocalData()
 
-	if !assert.Eventually(t, func() bool {
-		return len(filterSetCalls(mock.SnapshotSetCalls(), "SetGMSettings")) >= 2
-	}, 1*time.Second, 10*time.Millisecond) {
-		return
-	}
+	bc.WaitPMC()
 
 	gmCalls := filterSetCalls(mock.SnapshotSetCalls(), "SetGMSettings")
-	if !assert.Len(t, gmCalls, 2) {
-		return
-	}
+	require.Len(t, gmCalls, 1)
+	assert.Equal(t, testControlledCfg, gmCalls[0].CfgName)
 
 	for _, call := range gmCalls {
 		gs := call.GMSettings
@@ -388,7 +364,6 @@ func TestAnnounceLocalData_Holdover165_NotTimeTraceable(t *testing.T) {
 func TestAnnounceLocalData_NilDownstreamTimeProperties_SkipsGMSettings(t *testing.T) {
 	mock := &pmc.MockClient{}
 	bc := newPMCTestTBCClock(mock)
-	cfgName := testCfgName
 
 	bc.leadingClockData.clockID = "aabbcc.fffe.ddeeff"
 	bc.controlledPortsConfig = testControlledCfg
@@ -398,7 +373,7 @@ func TestAnnounceLocalData_NilDownstreamTimeProperties_SkipsGMSettings(t *testin
 		ClockClass: fbprotocol.ClockClass(135),
 	}
 
-	bc.announceLocalData(cfgName)
+	bc.announceLocalData()
 
 	// EGP runs in a goroutine; GM settings should be skipped
 	if !assert.Eventually(t, func() bool {
@@ -1085,48 +1060,42 @@ func TestAddEvent_SourceLostPropagation(t *testing.T) {
 	}
 }
 
-func TestIsSourceLostBC_StaleDetailFixed(t *testing.T) {
-	now := time.Now().UnixMilli()
+func TestUnconfiguredSourceIgnoresRawLock(t *testing.T) {
+	bc := newPMCTestTBCClock(nil)
+	bc.GetData(event.PTP4l).AddEvent(makeTBCEvent(event.PTP4l, event.PTP_LOCKED, 10, false))
+	require.True(t, bc.isSourceLostBC())
+}
 
-	t.Run("stale LOCKED detail on other iface keeps isSourceLostBC false (no cross-hardware bleeding)", func(t *testing.T) {
-		ptp4lData := &event.Data{
-			ProcessName: event.PTP4l,
-			Details: []*event.DataDetails{
-				{IFace: testEno8903, State: event.PTP_LOCKED, SourceLost: false, Time: now - 5000},
-				{IFace: testEno8703, State: event.PTP_LOCKED, SourceLost: false, Time: now - 3000},
-			},
-		}
-		dpllData := &event.Data{
-			ProcessName: event.DPLL,
-			Details: []*event.DataDetails{
-				{IFace: testEno8703, State: event.PTP_LOCKED, Time: now},
-			},
-		}
-
-		bc := newPMCTestTBCClock(nil)
-		bc.data = []*event.Data{ptp4lData, dpllData}
-
-		assert.False(t, bc.isSourceLostBC(), "before source-lost event, ptpLost should be false")
-
-		ptp4lData.AddEvent(event.Event{
-			Source: event.PTP4l,
-			IFace:  testEno8703,
-			Time:   now,
-			Data:   &event.StateData{State: event.PTP_FREERUN, SourceLost: true},
-		})
-
-		assert.False(t, bc.isSourceLostBC(), "stale LOCKED detail on other iface prevents ptpLost")
-	})
+func TestSourceResetDiscardsQueuedHardwareActions(t *testing.T) {
+	bc := newPMCTestTBCClock(nil)
+	calls := make(chan bool, maxPendingSourceActions+1)
+	release := make(chan struct{})
+	finish := sync.OnceFunc(func() { close(release) })
+	defer finish()
+	_, err := bc.ConfigureSourceQualification([]string{testTBCIface}, utils.QualificationConfig{
+		QualifiedThreshold: 100, DisqualifiedThreshold: 100, QualifiedSamples: 1, DisqualifiedSamples: 1,
+	}, func(qualified bool) error { calls <- qualified; <-release; return nil })
+	require.NoError(t, err)
+	bc.enqueueSourceAction(false)
+	require.False(t, <-calls)
+	for range maxPendingSourceActions + 1 {
+		bc.enqueueSourceAction(true)
+	}
+	require.Len(t, bc.sourceActions.pending, maxPendingSourceActions)
+	bc.ResetSource(event.PTP4l)
+	finish()
+	bc.WaitSourceActions()
+	require.Empty(t, calls, "reset invalidates the queued enables")
 }
 
 func TestUpdateBCState(t *testing.T) {
 	t.Run("FREERUN to LOCKED", func(t *testing.T) {
-		bc, _ := newLockedTBCClock()
+		bc, _ := newLockedTBCClock(t)
 		assert.Equal(t, event.PTP_LOCKED, bc.syncState.State, "should be LOCKED")
 	})
 
 	t.Run("FREERUN does not recover while ts2phc remains undisciplined", func(t *testing.T) {
-		bc, _ := newLockedTBCClock()
+		bc, _ := newLockedTBCClock(t)
 		bc.AddEvent(event.Event{
 			Source: event.TS2PHC, IFace: "ens1f1", CfgName: "ts2phc.0.config",
 			ClockType: event.BC, Time: time.Now().UnixMilli(),
@@ -1147,7 +1116,7 @@ func TestUpdateBCState(t *testing.T) {
 	})
 
 	t.Run("LOCKED to FREERUN via offset", func(t *testing.T) {
-		bc, _ := newLockedTBCClock()
+		bc, _ := newLockedTBCClock(t)
 
 		result := bc.AddEvent(makeTBCEvent(event.DPLL, event.PTP_LOCKED, 2000, false))
 		assert.Equal(t, event.PTP_FREERUN, result.State, "should transition to FREERUN")
@@ -1155,7 +1124,7 @@ func TestUpdateBCState(t *testing.T) {
 	})
 
 	t.Run("LOCKED to FREERUN when any ts2phc interface loses discipline", func(t *testing.T) {
-		bc, _ := newLockedTBCClock()
+		bc, _ := newLockedTBCClock(t)
 		bc.AddEvent(event.Event{
 			Source: event.TS2PHC, IFace: "ens1f1", CfgName: "ts2phc.0.config",
 			ClockType: event.BC, Time: time.Now().UnixMilli(),
@@ -1173,9 +1142,9 @@ func TestUpdateBCState(t *testing.T) {
 	})
 
 	t.Run("LOCKED to HOLDOVER via source lost", func(t *testing.T) {
-		bc, _ := newLockedTBCClock()
+		bc, _ := newLockedTBCClock(t)
 
-		result := bc.AddEvent(makeTBCEvent(event.Ptp4lProcessName, event.PTP_FREERUN, 10, true))
+		result := observeTBCSource(bc, event.PTPSourceObservation{SourceLost: true})
 		assert.Equal(t, event.PTP_HOLDOVER, result.State, "should transition to HOLDOVER")
 		assert.Equal(t, fbprotocol.ClockClass(135), result.ClockClass, "clockClass should be 135 (holdover in-spec)")
 	})
@@ -1188,7 +1157,7 @@ func TestUpdateBCState(t *testing.T) {
 		alias.AddInterface("/dev/ptp0", upstream)
 		alias.AddInterface("/dev/ptp1", follower)
 
-		bc, _ := newLockedTBCClock()
+		bc, _ := newLockedTBCClock(t)
 		result := bc.AddEvent(makeTBCEvent(event.DPLL, event.PTP_HOLDOVER, 10, true))
 		require.Equal(t, event.PTP_HOLDOVER, result.State)
 
@@ -1206,22 +1175,23 @@ func TestUpdateBCState(t *testing.T) {
 	})
 
 	t.Run("HOLDOVER to LOCKED", func(t *testing.T) {
-		bc, _ := newLockedTBCClock()
+		bc, _ := newLockedTBCClock(t)
 
-		result := bc.AddEvent(makeTBCEvent(event.Ptp4lProcessName, event.PTP_FREERUN, 10, true))
+		result := observeTBCSource(bc, event.PTPSourceObservation{SourceLost: true})
 		assert.Equal(t, event.PTP_HOLDOVER, result.State, "setup: should be HOLDOVER")
 
 		bc.leadingClockData.inSyncFilter.Reset()
 		bc.AddEvent(makeTBCEvent(event.DPLL, event.PTP_LOCKED, 5, false))
+		qualifyTBCSource(bc)
 		fillBCDataWindows(bc, 5)
-		result = bc.AddEvent(makeTBCEvent(event.Ptp4lProcessName, event.PTP_LOCKED, 5, false))
+		result = bc.AddEvent(makeTBCEvent(event.PTP4l, event.PTP_LOCKED, 5, false))
 		assert.Equal(t, event.PTP_LOCKED, result.State, "should transition back to LOCKED")
 	})
 
 	t.Run("HOLDOVER to FREERUN via offset", func(t *testing.T) {
-		bc, _ := newLockedTBCClock()
+		bc, _ := newLockedTBCClock(t)
 
-		result := bc.AddEvent(makeTBCEvent(event.Ptp4lProcessName, event.PTP_FREERUN, 10, true))
+		result := observeTBCSource(bc, event.PTPSourceObservation{SourceLost: true})
 		assert.Equal(t, event.PTP_HOLDOVER, result.State, "setup: should be HOLDOVER")
 
 		result = bc.AddEvent(makeTBCEvent(event.DPLL, event.PTP_HOLDOVER, 2000, false))
@@ -1230,9 +1200,9 @@ func TestUpdateBCState(t *testing.T) {
 	})
 
 	t.Run("HOLDOVER in-spec to out-of-spec", func(t *testing.T) {
-		bc, _ := newLockedTBCClock()
+		bc, _ := newLockedTBCClock(t)
 
-		result := bc.AddEvent(makeTBCEvent(event.Ptp4lProcessName, event.PTP_FREERUN, 10, true))
+		result := observeTBCSource(bc, event.PTPSourceObservation{SourceLost: true})
 		assert.Equal(t, event.PTP_HOLDOVER, result.State, "setup: should be HOLDOVER")
 		assert.Equal(t, fbprotocol.ClockClass(135), result.ClockClass, "setup: should be in-spec (135)")
 
@@ -1281,7 +1251,7 @@ func TestUpdateBCStateHoldoverDisabled(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			bc, rec := newLockedTBCClock()
+			bc, rec := newLockedTBCClock(t)
 			if tt.ppsFedLeader {
 				bc.leadingClockData.leadingInterface = ""
 				bc.SetConfiguredLeadingInterface(testTBCIface)
@@ -1293,7 +1263,7 @@ func TestUpdateBCStateHoldoverDisabled(t *testing.T) {
 			rec.messages = nil
 
 			// Upstream lost while the cached leading DPLL is still locked with a small offset.
-			result := bc.AddEvent(makeTBCEvent(event.Ptp4lProcessName, event.PTP_FREERUN, 10, true))
+			result := observeTBCSource(bc, event.PTPSourceObservation{SourceLost: true})
 			assert.Equal(t, tt.wantState, result.State)
 			assert.Equal(t, tt.wantClass, result.ClockClass)
 
@@ -1401,7 +1371,7 @@ func TestTBCClock_ParentDSUpdate(t *testing.T) {
 	})
 
 	t.Run("LOCKED clock propagates upstream clock class immediately", func(t *testing.T) {
-		bc, _ := newLockedTBCClock()
+		bc, _ := newLockedTBCClock(t)
 		assert.Equal(t, event.PTP_LOCKED, bc.syncState.State, "precondition: clock must be LOCKED")
 
 		bc.AddEvent(event.Event{Source: event.PMC, Data: &event.ParentDSData{ParentDataSet: protocol.ParentDataSet{
@@ -1416,7 +1386,7 @@ func TestTBCClock_ParentDSUpdate(t *testing.T) {
 	})
 
 	t.Run("LOCKED clock sends IPC on clock class change", func(t *testing.T) {
-		bc, rio := newLockedTBCClock()
+		bc, rio := newLockedTBCClock(t)
 		bc.AddEvent(event.Event{Source: event.PMC, Data: &event.ParentDSData{ParentDataSet: protocol.ParentDataSet{
 			GrandmasterClockClass: 7,
 		}}})
@@ -1475,7 +1445,19 @@ func tbcLeadingClockParams() *LeadingClockParams {
 	return p
 }
 
-func newLockedTBCClock() (*TBC, *ipcRecorder) {
+func observeTBCSource(bc *TBC, observation event.PTPSourceObservation) SyncState {
+	observation.Generation = bc.ptpSource.generation
+	bc.ObserveSource(event.Event{Source: event.PTP4l, CfgName: bc.cfgName, IFace: testTBCIface}, &observation)
+	return bc.syncState
+}
+
+func qualifyTBCSource(bc *TBC) {
+	observeTBCSource(bc, event.PTPSourceObservation{PortRole: utils.ToPtr(parserconstants.PortRoleSlave)})
+	observeTBCSource(bc, event.PTPSourceObservation{ServoState: "s2", Offset: 5})
+}
+
+func newLockedTBCClock(t *testing.T) (*TBC, *ipcRecorder) {
+	t.Helper()
 	rec := ipcRecorder{}
 	bc := &TBC{
 		BaseClock: BaseClock{
@@ -1494,9 +1476,18 @@ func newLockedTBCClock() (*TBC, *ipcRecorder) {
 			ClockAccuracy: fbprotocol.ClockAccuracyUnknown,
 		},
 	}
+	lockTBCClock(t, bc)
+	return bc, &rec
+}
+
+func lockTBCClock(t *testing.T, bc *TBC) {
+	t.Helper()
 	bc.AddEvent(makeTBCEvent(event.DPLL, event.PTP_LOCKED, 10, false))
+	_, err := bc.ConfigureSourceQualification([]string{testTBCIface}, utils.QualificationConfig{
+		QualifiedThreshold: 100, DisqualifiedThreshold: 100, QualifiedSamples: 1, DisqualifiedSamples: 1}, nil)
+	require.NoError(t, err)
+	qualifyTBCSource(bc)
 	bc.AddEvent(makeTBCEvent(event.Ptp4lProcessName, event.PTP_LOCKED, 10, false))
 	fillBCDataWindows(bc, 10)
 	bc.AddEvent(makeTBCEvent(event.DPLL, event.PTP_LOCKED, 10, false))
-	return bc, &rec
 }

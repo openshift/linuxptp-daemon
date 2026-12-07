@@ -2,8 +2,25 @@
 package utils
 
 import (
+	"errors"
+	"os"
 	"regexp"
+	"time"
+
+	"github.com/golang/glog"
 )
+
+// KillAfterGrace requires a captured child handle so a late timer cannot signal a reused PID.
+func KillAfterGrace(name string, kill func() error) *time.Timer {
+	const grace = 2 * time.Second
+	return time.AfterFunc(grace, func() {
+		if err := kill(); err == nil {
+			glog.Warningf("Sent SIGKILL to %s after %s shutdown grace", name, grace)
+		} else if !errors.Is(err, os.ErrProcessDone) {
+			glog.Errorf("Failed to send SIGKILL to %s: %v", name, err)
+		}
+	})
+}
 
 // ToPtr returns a pointer to a copy of v.
 func ToPtr[T any](v T) *T { return &v }

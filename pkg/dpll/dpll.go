@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"math"
-
 	"strconv"
 	"sync"
 	"time"
@@ -18,7 +17,7 @@ import (
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/process"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/utils"
 	"github.com/mdlayher/genetlink"
-	"golang.org/x/sync/semaphore"
+	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -100,7 +99,6 @@ type DpllConfig struct {
 	frequencyTraceable     bool
 	state                  event.PTPState
 	processState           process.State
-	onHoldover             bool
 	holdoverEstimate       int64
 	closing                bool
 	sourceLost             bool
@@ -108,10 +106,9 @@ type DpllConfig struct {
 	profile                *ptpv1.PtpProfile
 	dependsOn              []event.EventSource
 	stopCh                 chan struct{}
-	holdoverCloseCh        chan bool
+	holdoverStop           chan struct{} // identity of the active holdover, or nil
 	ticker                 *time.Ticker
 	apiType                dpllApiType
-	conn                   *nl.Conn
 	// We need to keep latest DPLL status values, since Netlink device
 	// change indications don't contain all the status fields, but
 	// only the changed one(s)
@@ -123,8 +120,11 @@ type DpllConfig struct {
 	// iface from other DPLL units that might be present on the system. Clock ID implementation
 	// is driver-specific and vendor-specific.
 	clockId uint64
+
+	// Netlink, holdover, and readers share the lifetime and timing state.
 	sync.RWMutex
 	wg                       sync.WaitGroup
+	workers                  sync.WaitGroup // holdover workers
 	phaseOffsetPinFilter     map[string]map[string]string
 	inSyncConditionThreshold uint64
 	inSyncConditionTimes     uint64
@@ -140,21 +140,29 @@ type DpllConfig struct {
 }
 
 func (d *DpllConfig) InSpec() bool {
+	d.RLock()
+	defer d.RUnlock()
 	return d.inSpec
 }
 
 // DependsOn ...  depends on other events
 func (d *DpllConfig) DependsOn() []event.EventSource {
+	d.RLock()
+	defer d.RUnlock()
 	return d.dependsOn
 }
 
 // SetDependsOn ... set depends on ..
 func (d *DpllConfig) SetDependsOn(dependsOn []event.EventSource) {
+	d.Lock()
+	defer d.Unlock()
 	d.dependsOn = dependsOn
 }
 
 // PTPState returns the DPLL clock lock state (FREERUN/LOCKED/HOLDOVER).
 func (d *DpllConfig) PTPState() event.PTPState {
+	d.RLock()
+	defer d.RUnlock()
 	return d.state
 }
 
@@ -164,16 +172,26 @@ func (d *DpllConfig) PTPState() event.PTPState {
 // The units are picoseconds.
 // We further divide it by 1000 to report nanoseconds
 func (d *DpllConfig) SetPhaseOffset(phaseOffset int64) {
-	d.phaseOffset = int64(math.Round(float64(phaseOffset / nl.DpllPhaseOffsetDivider / 1000)))
+	d.Lock()
+	defer d.Unlock()
+	d.phaseOffset = phaseOffsetNanos(phaseOffset)
+}
+
+func phaseOffsetNanos(offset int64) int64 {
+	return int64(math.Round(float64(offset / nl.DpllPhaseOffsetDivider / 1000)))
 }
 
 // SourceLost ... get source status
 func (d *DpllConfig) SourceLost() bool {
+	d.RLock()
+	defer d.RUnlock()
 	return d.sourceLost
 }
 
 // SetSourceLost ... set source status
 func (d *DpllConfig) SetSourceLost(sourceLost bool) {
+	d.Lock()
+	defer d.Unlock()
 	d.sourceLost = sourceLost
 }
 
@@ -185,6 +203,8 @@ func (d *DpllConfig) SetHardwareConfigHandler(handler func(devices []*nl.DoDevic
 
 // PhaseOffset ... get phase offset
 func (d *DpllConfig) PhaseOffset() int64 {
+	d.RLock()
+	defer d.RUnlock()
 	return d.phaseOffset
 }
 
@@ -215,11 +235,15 @@ func (d *DpllConfig) phaseOffsetStr() string {
 
 // FrequencyStatus ... get frequency status
 func (d *DpllConfig) FrequencyStatus() int64 {
+	d.RLock()
+	defer d.RUnlock()
 	return d.frequencyStatus
 }
 
 // PhaseStatus get phase status
 func (d *DpllConfig) PhaseStatus() int64 {
+	d.RLock()
+	defer d.RUnlock()
 	return d.phaseStatus
 }
 
@@ -249,6 +273,11 @@ func (d *DpllConfig) setProcessState(s process.State) {
 	d.Lock()
 	d.processState = s
 	d.Unlock()
+}
+
+// MarkDead records a failed start without overriding a running or stopping process.
+func (d *DpllConfig) MarkDead() {
+	process.MarkDead(&d.RWMutex, &d.processState)
 }
 
 // Profile returns the PTP profile associated with DpllConfig.
@@ -310,26 +339,34 @@ func (d *DpllConfig) IFace() string {
 // Stop stops DPLL monitoring.
 func (d *DpllConfig) Stop() error {
 	glog.Infof("stopping %s", d.Name())
+	if d.requestStop() {
+		d.wg.Wait()
+		glog.Infof("Process %s terminated", d.Name())
+	}
+	return nil
+}
+
+func (d *DpllConfig) requestStop() bool {
 	d.Lock()
+	defer d.Unlock()
 	if d.processState == process.Created || d.processState == process.Stopping || d.processState == process.Stopped || d.processState == process.Dead {
-		d.Unlock()
-		return nil
+		return false
 	}
 	d.processState = process.Stopping
-	stopCh := d.stopCh
-	d.Unlock()
-
+	d.closing = true
+	d.stopHoldover()
+	if d.stopCh != nil {
+		close(d.stopCh)
+	}
 	if d.ticker != nil {
 		d.ticker.Stop()
 		glog.Infof("Ticker stopped %s", d.Name())
 	}
-	if stopCh != nil {
-		close(stopCh)
-	}
-	d.wg.Wait()
-	glog.Infof("Process %s terminated", d.Name())
-	return nil
+	return true
 }
+
+// Wait joins the monitor, including its final publication, after starts are stopped.
+func (d *DpllConfig) Wait() { d.wg.Wait() }
 
 // SyncInitialState does a one-shot synchronous DPLL device dump and sends an
 // initial state event. It must be called after NewDpll has set up the
@@ -369,7 +406,7 @@ func (d *DpllConfig) emitProcessStatus(status int64) {
 	if d.processConfig.EventChannel == nil {
 		return
 	}
-	d.processConfig.EventChannel <- event.ProcessStatusEvent(event.DPLL, d.processConfig.ConfigName, d.processConfig.ClockType, d.iface, status)
+	d.processConfig.ProfileGeneration.Send(d.processConfig.EventChannel, event.ProcessStatusEvent(event.DPLL, d.processConfig.ConfigName, d.processConfig.ClockType, d.iface, status))
 }
 
 // Start begins DPLL monitoring.
@@ -385,7 +422,9 @@ func (d *DpllConfig) Start(_ context.Context) error {
 		return fmt.Errorf("%s is stopping", d.Name())
 	}
 	d.stopCh = make(chan struct{})
+	d.closing = false
 	d.processState = process.Starting
+	d.wg.Add(1)
 	d.Unlock()
 
 	d.run()
@@ -393,10 +432,13 @@ func (d *DpllConfig) Start(_ context.Context) error {
 }
 
 func (d *DpllConfig) run() {
-	d.wg.Add(1)
 	go func() {
 		defer d.wg.Done()
 		defer func() {
+			if !d.processConfig.ProfileGeneration.Active() {
+				d.requestStop() // Release any holdover worker even before ProcessManager calls Stop.
+			}
+			d.workers.Wait() // netlink has closed, so no new holdover work can be added
 			if d.State() == process.Stopping {
 				d.setProcessState(process.Stopped)
 			} else {
@@ -404,7 +446,14 @@ func (d *DpllConfig) run() {
 			}
 			d.emitProcessStatus(0)
 		}()
-		d.setProcessState(process.Running)
+		// The monitor and Stop share the child state.
+		d.Lock()
+		if d.closing || !d.processConfig.ProfileGeneration.Active() {
+			d.Unlock()
+			return
+		}
+		d.processState = process.Running
+		d.Unlock()
 		d.emitProcessStatus(1)
 		d.MonitorDpll()
 	}()
@@ -428,7 +477,6 @@ func NewDpll(clockId uint64, localMaxHoldoverOffSet, localHoldoverTimeout, maxIn
 		timer:                    0,
 		state:                    event.PTP_FREERUN,
 		iface:                    iface,
-		onHoldover:               false,
 		closing:                  false,
 		sourceLost:               false,
 		frequencyTraceable:       false,
@@ -540,7 +588,7 @@ func (d *DpllConfig) nlUpdateState(devices []*nl.DoDeviceGetReply, pins []*nl.Pi
 	}
 	for _, pin := range pins {
 		if index, ok := d.ActivePhaseOffsetPin(pin); ok {
-			d.SetPhaseOffset(pin.ParentDevice[index].PhaseOffset)
+			d.phaseOffset = phaseOffsetNanos(pin.ParentDevice[index].PhaseOffset)
 			glog.Info("setting phase offset to ", d.phaseOffset, " ns for clock id ", d.clockId, " iface ", d.iface)
 			valid = true
 		}
@@ -554,23 +602,21 @@ func (d *DpllConfig) nlUpdateState(devices []*nl.DoDeviceGetReply, pins []*nl.Pi
 func (d *DpllConfig) applyStateUpdate(devices []*nl.DoDeviceGetReply, pins []*nl.PinInfo) {
 	d.Lock()
 	defer d.Unlock()
-	if d.nlUpdateState(devices, pins) {
+	if !d.closing && d.processConfig.ProfileGeneration.Active() && d.nlUpdateState(devices, pins) {
 		d.stateDecision()
 	}
 }
 
 // monitorNtf receives a multicast unsolicited notification and
 // calls dpll state updating function.
-func (d *DpllConfig) monitorNtf(c *genetlink.Conn) {
+func (d *DpllConfig) monitorNtf(c *genetlink.Conn) error {
 	for {
 		msgs, _, err := c.Receive()
+		if d.monitorStopping() {
+			return nil
+		}
 		if err != nil {
-			if err.Error() == "netlink receive: use of closed file" {
-				glog.Infof("netlink connection has been closed - stop monitoring for %s", d.iface)
-			} else {
-				glog.Error(err)
-			}
-			return
+			return err
 		}
 		devices, pins := []*nl.DoDeviceGetReply{}, []*nl.PinInfo{}
 		for _, msg := range msgs {
@@ -578,23 +624,20 @@ func (d *DpllConfig) monitorNtf(c *genetlink.Conn) {
 			switch msg.Header.Command {
 			case nl.DpllCmdDeviceChangeNtf:
 				devices, err = nl.ParseDeviceReplies([]genetlink.Message{msg})
-				if err != nil {
-					glog.Error(err)
-					return
-				}
 			case nl.DpllCmdPinChangeNtf:
 				pins, err = nl.ParsePinReplies([]genetlink.Message{msg})
-				if err != nil {
-					glog.Error(err)
-					return
-				}
 			default:
 				glog.Info("unhandled dpll message", msg.Header.Command, msg.Data)
-
+			}
+			if err != nil {
+				return err
 			}
 		}
 		// Pass device notifications to hardwareconfig handler if present
 		// All logic (clock ID matching, lock status checking) happens in hardwareconfig layer
+		if d.monitorStopping() {
+			return nil
+		}
 		if len(devices) > 0 && d.hardwareConfigHandler != nil {
 			if err = d.hardwareConfigHandler(devices); err != nil {
 				glog.Errorf("hardwareconfig handler error: %v", err)
@@ -632,117 +675,109 @@ func (d *DpllConfig) MonitorDpllMock() {
 
 // MonitorDpllNetlink monitors DPLL through netlink
 func (d *DpllConfig) MonitorDpllNetlink() {
-	redial := true
-	var replies []*nl.DoDeviceGetReply
-	var err error
-	var sem *semaphore.Weighted
-	for {
-		if redial {
-			if d.conn == nil {
-				if conn, err2 := nl.Dial(nil); err2 != nil {
-					d.conn = nil
-					glog.Infof("failed to establish dpll netlink connection (%s): %s", d.iface, err2)
-					goto checkExit
-				} else {
-					d.conn = conn
-				}
+	generation := d.processConfig.ProfileGeneration
+	ctx := context.Background()
+	if generation != nil {
+		ctx = generation.Context
+	}
+	for !d.monitorStopping() {
+		retryDelay := 250 * time.Millisecond
+		c, err := d.connectNetlinkMonitor()
+		if err != nil {
+			if d.monitorStopping() {
+				break
 			}
-
-			c := d.conn.GetGenetlinkConn()
-			mcastID, found := d.conn.GetMcastGroupID(nl.DpllMCGRPMonitor)
-			if !found {
-				glog.Warning("multicast ID ", nl.DpllMCGRPMonitor, " not found")
-				goto abort
-			}
-
-			replies, err = d.conn.DumpDeviceGet()
-			if err != nil {
-				goto abort
-			}
-
-			d.devices = replies
-
-			d.applyStateUpdate(replies, []*nl.PinInfo{})
-
-			err = c.JoinGroup(mcastID)
-			if err != nil {
-				goto abort
-			}
-
-			sem = semaphore.NewWeighted(1)
-			err = sem.Acquire(context.Background(), 1)
-			if err != nil {
-				goto abort
-			}
-
-			go func() {
-				defer sem.Release(1)
-				d.monitorNtf(c)
-			}()
-
-			goto checkExit
-
-		abort:
-			d.stopDpll()
+			glog.Warningf("failed to establish dpll netlink monitoring (%s): %v", d.iface, err)
+			retryDelay = 2 * time.Second
+		} else if d.monitorNetlinkConn(ctx, c) {
+			glog.Infof("dpll monitoring exited, initiating redial (%s)", d.iface)
+		} else {
+			break
 		}
-
-	checkExit:
 		select {
 		case <-d.stopCh:
-			glog.Infof("terminating netlink dpll monitoring")
-			select {
-			case d.processConfig.EventChannel <- event.Event{
-				Source:    event.DPLL,
-				IFace:     d.iface,
-				CfgName:   d.processConfig.ConfigName,
-				ClockType: d.processConfig.ClockType,
-				Time:      time.Now().UnixMilli(),
-				Reset:     true,
-			}:
-			default:
-				glog.Error("failed to send dpll event terminated event")
-			}
-			d.stopDpll()
-			// Allow generated events some time to get processed
-			time.Sleep(time.Second)
-			if d.onHoldover {
-				close(d.holdoverCloseCh)
-				glog.Infof("closing holdover for %s", d.iface)
-				d.onHoldover = false
-				d.closing = true
-			}
-
-			return
-
-		default:
-			redial = func() bool {
-				ctx, cancel := context.WithTimeout(context.Background(), time.Second*2)
-				defer cancel()
-
-				if sem == nil {
-					return false
-				}
-
-				if err = sem.Acquire(ctx, 1); err != nil {
-					return false
-				}
-
-				glog.Infof("dpll monitoring exited, initiating redial (%s)", d.iface)
-				d.stopDpll()
-				return true
-			}()
-			time.Sleep(time.Millisecond * 250) // cpu saver
+		case <-ctx.Done():
+		case <-time.After(retryDelay):
 		}
+	}
+	glog.Infof("terminating netlink dpll monitoring (%s)", d.iface)
+	if !generation.Active() || d.processConfig.EventChannel == nil {
+		return
+	}
+	select {
+	case d.processConfig.EventChannel <- generation.Stamp(event.Event{
+		Source: event.DPLL, IFace: d.iface, CfgName: d.processConfig.ConfigName,
+		ClockType: d.processConfig.ClockType, Time: time.Now().UnixMilli(), Reset: true,
+	}):
+	default:
+		glog.Error("failed to send dpll event terminated event")
 	}
 }
 
-// stopDpll stops DPLL monitoring
-func (d *DpllConfig) stopDpll() {
-	if d.conn != nil {
-		if err := d.conn.Close(); err != nil {
-			glog.Errorf("error closing DPLL netlink connection: (%s) %s", d.iface, err)
+func (d *DpllConfig) monitorStopping() bool {
+	select {
+	case <-d.stopCh:
+		return true
+	default:
+		return !d.processConfig.ProfileGeneration.Active()
+	}
+}
+
+func (d *DpllConfig) connectNetlinkMonitor() (_ *genetlink.Conn, err error) {
+	// shortcut: setup calls must return before exit; make them cancelable if they stall retirement.
+	conn, err := nl.Dial(nil)
+	if err != nil {
+		return nil, err
+	}
+	c := conn.GetGenetlinkConn()
+	defer func() {
+		if err != nil {
+			d.closeNetlinkMonitor(c)
 		}
-		d.conn = nil
+	}()
+	if d.monitorStopping() {
+		return nil, context.Canceled
+	}
+	mcastID, found := conn.GetMcastGroupID(nl.DpllMCGRPMonitor)
+	if !found {
+		return nil, fmt.Errorf("multicast group %s not found", nl.DpllMCGRPMonitor)
+	}
+	replies, err := conn.DumpDeviceGet()
+	if err != nil {
+		return nil, err
+	}
+	if d.monitorStopping() {
+		return nil, context.Canceled
+	}
+	d.devices = replies
+	d.applyStateUpdate(replies, nil)
+	if err = c.JoinGroup(mcastID); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func (d *DpllConfig) monitorNetlinkConn(ctx context.Context, c *genetlink.Conn) bool {
+	receiver, ctx := errgroup.WithContext(ctx)
+	receiver.Go(func() error { return d.monitorNtf(c) })
+	select {
+	case <-d.stopCh:
+	case <-ctx.Done(): // Profile generation canceled or receiver failed.
+	}
+	d.closeNetlinkMonitor(c) // Unblock Receive before joining the listener.
+	err := receiver.Wait()
+	if d.monitorStopping() {
+		return false
+	}
+	if err != nil {
+		glog.Error(err)
+	}
+	return true
+}
+
+func (d *DpllConfig) closeNetlinkMonitor(c *genetlink.Conn) {
+	if err := c.Close(); err != nil {
+		glog.Errorf("error closing DPLL netlink connection (%s): %v", d.iface, err)
 	}
 }
 
@@ -770,7 +805,7 @@ func (d *DpllConfig) tgmHoldover() bool {
 	return d.processConfig.ClockType == event.GM && d.hasGNSSAsSource() && !d.hasFlag(FlagNoPhaseOffset)
 }
 
-// stateDecision
+// stateDecision updates timing state with the DPLL mutex held.
 func (d *DpllConfig) stateDecision() {
 	dpllStatus := d.getDpllState()
 
@@ -779,14 +814,6 @@ func (d *DpllConfig) stateDecision() {
 		d.inSpec = false
 		d.sourceLost = true
 		glog.Infof("%s dpll with %s source is in FREERUN", d.iface, d.dependsOn[0])
-		if d.hasLeadingSource() && d.onHoldover {
-			glog.Infof("trying to close holdover (%s)", d.iface)
-			select {
-			case d.holdoverCloseCh <- true:
-				glog.Infof("closing holdover for %s since DPLL flipped to Unlocked", d.iface)
-			default:
-			}
-		}
 		d.state = event.PTP_FREERUN
 		d.phaseOffset = FaultyPhaseOffset
 
@@ -798,24 +825,19 @@ func (d *DpllConfig) stateDecision() {
 			glog.Infof("non-leading DPLL %s is in holdover, reporting FREERUN", d.iface)
 		case (!d.inSpec && (!d.tgmHoldover() || d.state != event.PTP_HOLDOVER)) ||
 			(d.tgmHoldover() && d.LocalHoldoverTimeout == 0) ||
-			(d.hasPTPAsSource() && math.Abs(float64(d.PhaseOffset())) > float64(d.LocalMaxHoldoverOffSet)):
+			(d.hasPTPAsSource() && math.Abs(float64(d.phaseOffset)) > float64(d.LocalMaxHoldoverOffSet)):
 			glog.Infof("leading DPLL %s holdover out of spec (inSpec=%v, offset=%d, max=%d), state is FREERUN",
-				d.iface, d.inSpec, d.PhaseOffset(), d.LocalMaxHoldoverOffSet)
+				d.iface, d.inSpec, d.phaseOffset, d.LocalMaxHoldoverOffSet)
 			d.state = event.PTP_FREERUN
 			d.phaseOffset = FaultyPhaseOffset
 			d.sourceLost = true
-			select {
-			case d.holdoverCloseCh <- true:
-				glog.Infof("closing holdover for %s since holdover is out of spec", d.iface)
-			default:
-			}
-		case !d.onHoldover && !d.closing:
-			d.holdoverCloseCh = make(chan bool)
-			d.onHoldover = true
+		case d.holdoverStop == nil && !d.closing:
+			stop := make(chan struct{})
+			d.holdoverStop = stop
 			d.state = event.PTP_HOLDOVER
 			d.holdoverEstimate = d.phaseOffset
 			glog.Infof("starting holdover (%s)", d.iface)
-			go d.holdover()
+			d.workers.Go(func() { d.holdover(stop) })
 		}
 		if d.tgmHoldover() && d.state == event.PTP_HOLDOVER {
 			d.sourceLost = true
@@ -825,13 +847,6 @@ func (d *DpllConfig) stateDecision() {
 	case DPLL_LOCKED_HO_ACQ, DPLL_LOCKED:
 		if d.isOffsetInRange() {
 			glog.Infof("%s dpll is locked, source is not lost, offset is in range, state is DPLL_%s", d.iface, stateName(dpllStatus))
-			if d.hasLeadingSource() && d.onHoldover {
-				select {
-				case d.holdoverCloseCh <- true:
-					glog.Infof("closing holdover for %s since source is restored and locked ", d.iface)
-				default:
-				}
-			}
 			d.inSpec = true
 			d.sourceLost = false
 			d.state = event.PTP_LOCKED
@@ -840,17 +855,15 @@ func (d *DpllConfig) stateDecision() {
 			d.state = event.PTP_FREERUN
 			d.inSpec = false
 			d.phaseOffset = FaultyPhaseOffset
-			select {
-			case d.holdoverCloseCh <- true:
-				glog.Infof("closing holdover for %s since offset if out of spec", d.iface)
-			default:
-			}
 		}
+	}
+	if d.state != event.PTP_HOLDOVER {
+		d.stopHoldover()
 	}
 	d.sendDpllEvent()
 }
 
-// sendDpllEvent sends DPLL event to the event channel
+// sendDpllEvent snapshots DPLL state with the DPLL mutex held.
 func (d *DpllConfig) sendDpllEvent() {
 	if d.processConfig.EventChannel == nil {
 		glog.Info("Skip event - dpll is not yet initialized")
@@ -893,11 +906,11 @@ func (d *DpllConfig) sendDpllEvent() {
 		Data:       dpllData,
 	}
 	select {
-	case d.processConfig.EventChannel <- eventData:
+	case d.processConfig.EventChannel <- d.processConfig.ProfileGeneration.Stamp(eventData):
 		glog.Infof("dpll event sent for (%s): state %v, Offset %s, In spec %v, Source %v lost %v, On holdover %v",
-			d.iface, d.state, d.phaseOffsetStr(), d.inSpec, d.dependsOn[0], d.sourceLost, d.onHoldover)
+			d.iface, d.state, d.phaseOffsetStr(), d.inSpec, d.dependsOn[0], d.sourceLost, d.holdoverStop != nil)
 	default:
-		glog.Infof("failed to send dpll event, retying.(%s)", d.iface)
+		glog.Errorf("DPLL EVENT CHANNEL FULL for %s[%s]: DROPPING event", d.iface, d.ConfigName())
 	}
 }
 
@@ -942,66 +955,52 @@ func (d *DpllConfig) getWorseState(pstate, fstate int64) int64 {
 	return fstate
 }
 
-func (d *DpllConfig) holdover() {
+func (d *DpllConfig) stopHoldover() {
+	if d.holdoverStop != nil {
+		close(d.holdoverStop)
+		d.holdoverStop = nil
+	}
+}
+
+func (d *DpllConfig) expireHoldover() {
+	d.inSpec = false
+	d.state = event.PTP_FREERUN
+	d.phaseOffset = FaultyPhaseOffset
+	d.stopHoldover()
+	d.sendDpllEvent()
+}
+
+func (d *DpllConfig) holdover(stop <-chan struct{}) {
 	start := time.Now()
 	ticker := time.NewTicker(1 * time.Second)
-	defer func() {
-		ticker.Stop()
-		d.Lock()
-		d.onHoldover = false
-		restart := d.tgmHoldover() && d.state == event.PTP_LOCKED && d.getDpllState() == DPLL_HOLDOVER &&
-			d.processState != process.Stopping && d.processState != process.Stopped && d.processState != process.Dead
-		if restart {
-			select {
-			case _, open := <-d.holdoverCloseCh:
-				restart = open
-			default:
-			}
-		}
-		if restart {
-			d.stateDecision()
-		} else {
-			d.sendDpllEvent()
-		}
-		d.Unlock()
-	}()
-	d.Lock()
-	d.sendDpllEvent()
-	d.Unlock()
+	defer ticker.Stop()
+	timeout := time.NewTimer(time.Duration(d.LocalHoldoverTimeout) * time.Second)
+	defer timeout.Stop()
 	glog.Infof("setting dpll holdover for max holdover %v", d.LocalHoldoverTimeout)
-	for timeout := time.After(time.Duration(int64(d.LocalHoldoverTimeout) * int64(time.Second))); ; {
+	for {
 		select {
 		case <-ticker.C:
-			d.Lock()
-			stop := (d.tgmHoldover() && d.state != event.PTP_HOLDOVER) || d.advanceHoldover(time.Since(start))
-			d.Unlock()
-			if stop {
+			if d.advanceHoldover(stop, time.Since(start)) {
 				return
 			}
-		case <-timeout:
+		case <-timeout.C:
 			d.Lock()
-			if d.tgmHoldover() && d.LocalHoldoverTimeout != 0 {
-				stop := d.state != event.PTP_HOLDOVER || d.advanceHoldover(time.Since(start))
+			if d.holdoverStop != stop || !d.processConfig.ProfileGeneration.Active() {
 				d.Unlock()
-				if stop {
+				return
+			}
+			if d.tgmHoldover() && d.LocalHoldoverTimeout != 0 {
+				d.Unlock()
+				if d.advanceHoldover(stop, time.Since(start)) {
 					return
 				}
 				continue
 			}
-			d.inSpec = false // not in HO, Out of spec
-			d.state = event.PTP_FREERUN
-			d.phaseOffset = FaultyPhaseOffset
 			glog.Infof("holdover timer %d expired", d.timer)
-			d.sendDpllEvent()
+			d.expireHoldover()
 			d.Unlock()
 			return
-		case <-d.holdoverCloseCh:
-			glog.Info("holdover was closed")
-			d.Lock()
-			if !d.tgmHoldover() {
-				d.inSpec = true
-			}
-			d.Unlock()
+		case <-stop:
 			return
 		}
 	}
@@ -1009,23 +1008,29 @@ func (d *DpllConfig) holdover() {
 
 // advanceHoldover updates and reports one holdover sample.
 // It returns true when the caller should stop the holdover loop, or false to continue.
-func (d *DpllConfig) advanceHoldover(elapsed time.Duration) bool {
+func (d *DpllConfig) advanceHoldover(stop <-chan struct{}, elapsed time.Duration) bool {
+	d.RLock()
+	active := d.holdoverStop == stop && d.processConfig.ProfileGeneration.Active()
+	d.RUnlock()
+	if !active {
+		return true
+	}
 	offset, err := d.holdoverModel.Estimate(elapsed)
+	d.Lock()
+	defer d.Unlock()
+	// Relock (and even a new holdover) can occur during the estimate.
+	if d.holdoverStop != stop || !d.processConfig.ProfileGeneration.Active() {
+		return true
+	}
 	if err != nil || offset < 0 {
-		d.inSpec = false
-		d.state = event.PTP_FREERUN
-		d.phaseOffset = FaultyPhaseOffset
-		d.sendDpllEvent()
+		d.expireHoldover()
 		return true
 	}
 	d.phaseOffset = offset
-	glog.Infof("(%s) time since holdover start %f, offset %d nanosecond holdover %s", d.iface, elapsed.Seconds(), d.phaseOffset, strconv.FormatBool(d.onHoldover))
+	glog.Infof("(%s) time since holdover start %f, offset %d nanosecond", d.iface, elapsed.Seconds(), d.phaseOffset)
 	if d.tgmHoldover() {
 		if uint64(offset) > d.LocalMaxHoldoverOffSet {
-			d.inSpec = false
-			d.state = event.PTP_FREERUN
-			d.phaseOffset = FaultyPhaseOffset
-			d.sendDpllEvent()
+			d.expireHoldover()
 			return true
 		}
 		d.holdoverEstimate = offset
@@ -1033,10 +1038,7 @@ func (d *DpllConfig) advanceHoldover(elapsed time.Duration) bool {
 		d.state = event.PTP_HOLDOVER
 	} else if d.hasGNSSAsSource() {
 		if !d.frequencyTraceable && !d.isInSpecOffsetInRange() {
-			d.inSpec = false
-			d.state = event.PTP_FREERUN
-			d.phaseOffset = FaultyPhaseOffset
-			d.sendDpllEvent()
+			d.expireHoldover()
 			return true
 		}
 	} else {

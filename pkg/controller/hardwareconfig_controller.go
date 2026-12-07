@@ -78,6 +78,21 @@ type HardwareConfigReconciler struct {
 	// Protected by reconcileMutex - all reads/writes happen inside reconcileAllConfigs.
 	lastAppliedConfigs map[string]ptpv2alpha1.HardwareConfig
 
+	// retryUpdate retries the latest desired HardwareConfig set even if it
+	// matches lastAppliedConfigs. If A -> B fails after retiring A's PTP
+	// processes, reverting to A leaves an empty diff but still needs a restart.
+	//
+	// UpdateHardwareConfig can reject the update during daemon shutdown or
+	// time out waiting for old work to stop. A non-empty set can also fail
+	// DPLL pin discovery or clock-chain resolution (for example, a missing
+	// PTP profile or unresolvable pin or sysfs commands). Removing the last
+	// config still waits for old work; vendor-default reset errors are logged
+	// but do not by themselves trigger a retry.
+	//
+	// The flag clears once the update and PTP restart request succeed. It does
+	// not retry individual source actions or a subsequent failed PTP apply.
+	retryUpdate bool
+
 	// reconcileMutex prevents concurrent reconciliations to avoid race conditions
 	// when updating lastAppliedConfigs and triggering restarts.
 	// All access to lastAppliedConfigs must happen inside reconcileAllConfigs (which holds this mutex).
@@ -194,11 +209,11 @@ func (r *HardwareConfigReconciler) reconcileAllConfigs(ctx context.Context) (ctr
 	// Calculate the applicable hardware configurations for this node (BEFORE resolution)
 	applicableConfigs := r.calculateNodeHardwareConfigs(ctx, hwConfigList.Items)
 
-	// Compute diff once and reuse for change detection, description, and restart check
+	// Compute the effective change after filtering by the selected PTP profiles.
 	// Note: lastAppliedConfigs is protected by reconcileMutex (held by caller)
 	diff := diffHardwareConfigs(r.lastAppliedConfigs, applicableConfigs)
 
-	if !diff.HasChanges() {
+	if !diff.HasChanges() && !r.retryUpdate {
 		glog.V(2).Infof("Hardware configurations unchanged, syncing source status")
 		if err := r.syncHardwareConfigStatuses(ctx, applicableConfigs); err != nil {
 			return ctrl.Result{}, fmt.Errorf("failed to sync HardwareConfig source status: %w", err)
@@ -210,68 +225,21 @@ func (r *HardwareConfigReconciler) reconcileAllConfigs(ctx context.Context) (ctr
 	changeDescription := describeConfigChanges(diff)
 	glog.Infof("Hardware configurations changed (old: %d, new: %d). Changes: %s", len(r.lastAppliedConfigs), len(applicableConfigs), changeDescription)
 
-	// Store old configs for restart check (before updating lastAppliedConfigs)
-	oldConfigsForRestartCheck := deepCopyHardwareConfigMap(r.lastAppliedConfigs)
-
-	// Update last applied configs before applying (protected by reconcileMutex)
-	r.lastAppliedConfigs = deepCopyHardwareConfigMap(sliceToHardwareConfigMap(applicableConfigs))
-
-	// Configs changed - resolve and apply them
-	// Note: Resolution happens inside UpdateHardwareConfig in the hardwareconfig manager
-	if len(applicableConfigs) > 0 {
-		glog.Infof("Updating daemon hardware configuration with %d hardware configs for node %s", len(applicableConfigs), r.NodeName)
-
-		// Send hardware configuration update to daemon (HardwareConfigHandler)
-		if r.HardwareConfigHandler != nil {
-			err := r.HardwareConfigHandler.UpdateHardwareConfig(applicableConfigs)
-			if err != nil {
-				// Record event and update status for failed configs
-				r.recordUpdateFailure(ctx, applicableConfigs, err)
-				glog.Errorf("Failed to update daemon hardware configuration: %v (will retry after backoff)", err)
-				// Revert lastAppliedConfigs on failure so we retry (protected by reconcileMutex)
-				r.lastAppliedConfigs = deepCopyHardwareConfigMap(oldConfigsForRestartCheck)
-				// Requeue after a short delay to avoid immediate retry storms
-				return ctrl.Result{RequeueAfter: backoffTime}, nil
-			}
+	r.retryUpdate = true
+	if r.HardwareConfigHandler != nil {
+		if err := r.HardwareConfigHandler.UpdateHardwareConfig(applicableConfigs); err != nil {
+			r.recordUpdateFailure(ctx, applicableConfigs, err)
+			glog.Errorf("Failed to update daemon hardware configuration: %v (will retry after backoff)", err)
+			return ctrl.Result{RequeueAfter: backoffTime}, nil
 		}
-
-		glog.Infof("Successfully updated daemon hardware configuration configs=%d", len(applicableConfigs))
-
-		// Check if changed configs affect active profiles and trigger restart if needed
-		// Reuse the diff computed earlier (no need to recompute)
-		if r.checkIfChangedConfigsAffectActiveProfiles(diff) {
-			// Log the reason for restart
-			if len(oldConfigsForRestartCheck) == 0 {
-				glog.Infof("Initial hardware config application detected (no previous configs). Applying %d config(s) that affect active PTP profiles, triggering restart", len(applicableConfigs))
-			} else {
-				glog.Infof("Hardware config change detected: %s. Changed configs affect active PTP profiles on node %s, triggering restart", changeDescription, r.NodeName)
-			}
-			if err := r.ConfigUpdate.TriggerRestartForHardwareChange(); err != nil {
-				glog.Errorf("Failed to trigger PTP restart for hardware configuration change: %v", err)
-			} else {
-				glog.Infof("Successfully triggered PTP restart due to hardware configuration change")
-			}
-		} else {
-			glog.Infof("Changed hardware configs do not require PTP restart (no active profiles affected)")
-		}
-	} else {
-		glog.Infof("No applicable hardware configurations found for node %s", r.NodeName)
-
-		// Clear hardware configurations if needed
-		if r.HardwareConfigHandler != nil {
-			err := r.HardwareConfigHandler.UpdateHardwareConfig([]ptpv2alpha1.HardwareConfig{})
-			if err != nil {
-				// Record event for failure
-				r.recordUpdateFailure(ctx, []ptpv2alpha1.HardwareConfig{}, err)
-				glog.Errorf("Failed to clear daemon hardware configuration: %v (will retry after backoff)", err)
-				// Requeue after a short delay to avoid immediate retry storms
-				return ctrl.Result{RequeueAfter: backoffTime}, nil
-			}
-		}
-
-		// Update last applied configs to empty map on success (protected by reconcileMutex)
-		r.lastAppliedConfigs = make(map[string]ptpv2alpha1.HardwareConfig)
 	}
+	// Publication retired the previous runtime, even when the final config was removed.
+	if err := r.ConfigUpdate.TriggerRestartForHardwareChange(); err != nil {
+		glog.Errorf("Failed to trigger PTP restart for hardware configuration change: %v", err)
+		return ctrl.Result{RequeueAfter: backoffTime}, nil
+	}
+	r.lastAppliedConfigs = deepCopyHardwareConfigMap(sliceToHardwareConfigMap(applicableConfigs))
+	r.retryUpdate = false
 
 	if err := r.syncHardwareConfigStatuses(ctx, applicableConfigs); err != nil {
 		return ctrl.Result{}, fmt.Errorf("failed to sync HardwareConfig source status: %w", err)
@@ -352,15 +320,6 @@ type configDiff struct {
 // HasChanges returns true if there are any differences between old and new configs
 func (d *configDiff) HasChanges() bool {
 	return len(d.Added) > 0 || len(d.Removed) > 0 || len(d.Modified) > 0
-}
-
-// AllChanged returns all changed configs (added, removed, and modified combined)
-func (d *configDiff) AllChanged() []ptpv2alpha1.HardwareConfig {
-	result := make([]ptpv2alpha1.HardwareConfig, 0, len(d.Added)+len(d.Removed)+len(d.Modified))
-	result = append(result, d.Added...)
-	result = append(result, d.Removed...)
-	result = append(result, d.Modified...)
-	return result
 }
 
 // diffHardwareConfigs computes the differences between old configs (as a map) and new configs (as a slice).
@@ -540,43 +499,6 @@ func (r *HardwareConfigReconciler) calculateNodeHardwareConfigs(_ context.Contex
 	glog.Infof("Calculated hardware configurations for node=%s totalConfigs=%d (filtered from %d)",
 		r.NodeName, len(applicableConfigs), len(hwConfigs))
 	return applicableConfigs
-}
-
-// checkIfChangedConfigsAffectActiveProfiles checks if the changed hardware configs
-// are associated with active PTP profiles. Takes a pre-computed configDiff to avoid
-// redundant diff computation.
-func (r *HardwareConfigReconciler) checkIfChangedConfigsAffectActiveProfiles(diff configDiff) bool {
-	// Get currently active PTP profiles from the daemon
-	// ConfigUpdate is always set in production (required field)
-	activePTPProfiles := r.ConfigUpdate.GetCurrentPTPProfiles()
-
-	// If no active profiles, don't restart
-	if len(activePTPProfiles) == 0 {
-		glog.V(2).Infof("No active PTP profiles, skipping hardware config restart")
-		return false
-	}
-
-	if !diff.HasChanges() {
-		return false
-	}
-
-	activePTPProfilesSet := make(map[string]bool, len(activePTPProfiles))
-	for _, p := range activePTPProfiles {
-		activePTPProfilesSet[p] = true
-	}
-
-	// Check if any changed config is associated with an active PTP profile.
-	for _, changedCfg := range diff.AllChanged() {
-		relatedProfile := changedCfg.Spec.RelatedPtpProfileName
-		if relatedProfile != "" && ptpProfileNameMatchesActive(relatedProfile, activePTPProfilesSet) {
-			glog.Infof("Changed hardware config '%s' is associated with active PTP profile '%s', will trigger restart",
-				changedCfg.Name, relatedProfile)
-			return true
-		}
-	}
-
-	glog.V(2).Infof("Changed hardware configs are not associated with active PTP profiles %v", activePTPProfiles)
-	return false
 }
 
 // SetupWithManager sets up the controller with the Manager

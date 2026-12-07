@@ -104,13 +104,13 @@ func TestFindGNSSDevice(t *testing.T) {
 	})
 
 	t.Run("serialDevice matcher delegates to ACPI device detection", func(t *testing.T) {
+		t.Cleanup(setupReadDirMock(map[string][]os.DirEntry{"/sys/class/tty": {}}, nil))
 		_, err := findGNSSDevice(&ptpv2alpha1.GNSSMatcher{
 			SerialDevice: &ptpv2alpha1.SerialDevice{
 				ACPI: &ptpv2alpha1.ACPIDevice{HID: "INTC10EE", UID: "00"},
 			},
 		})
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "no tty device found for ACPI serial device")
+		assert.ErrorContains(t, err, "no tty device found for ACPI serial device INTC10EE:00")
 	})
 
 	t.Run("USB matcher delegates to USB device detection", func(t *testing.T) {

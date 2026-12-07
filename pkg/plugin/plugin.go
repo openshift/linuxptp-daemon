@@ -41,7 +41,7 @@ type PopulateHwConfig func(*interface{}, *[]ptpv1.HwConfig) error
 type AfterRunPTPCommand func(*interface{}, *ptpv1.PtpProfile, string) error
 
 // SetEventChannel type
-type SetEventChannel func(*interface{}, chan<- event.Event)
+type SetEventChannel func(*interface{}, chan<- event.Event, *event.ProfileGeneration)
 
 // ProcessLog type
 type ProcessLog func(*interface{}, string, string) string
@@ -112,11 +112,11 @@ func (pm *PluginManager) PopulateHwConfig(hwconfigs *[]ptpv1.HwConfig) {
 }
 
 // SetEventChannel passes the event channel to all plugins that need it.
-func (pm *PluginManager) SetEventChannel(ch chan<- event.Event) {
+func (pm *PluginManager) SetEventChannel(ch chan<- event.Event, generation *event.ProfileGeneration) {
 	for pluginName, pluginObject := range pm.Plugins {
 		pluginFunc := pluginObject.SetEventChannel
 		if pluginFunc != nil {
-			pluginFunc(pm.Data[pluginName], ch)
+			pluginFunc(pm.Data[pluginName], ch, generation)
 		}
 	}
 }

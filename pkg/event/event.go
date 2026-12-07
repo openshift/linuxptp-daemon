@@ -1,6 +1,7 @@
 package event
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -186,16 +187,14 @@ func (d *OffsetData) String() string {
 }
 
 // PTPSourceObservation is a fresh upstream PTP fact, before offset averaging.
-// Event identifies the local contributor, config and physical interface. Reply
-// must be buffered (capacity one); it lets the scanner apply hardware changes
-// after clock evaluation, without running hardware I/O under the manager lock.
+// Event identifies the local contributor, config and physical interface.
 type PTPSourceObservation struct {
 	Generation uint64
 	PortRole   *parserconstants.PTPPortRole
 	Offset     float64
 	ServoState string
 	SourceLost bool
-	Reply      chan SourceQualification
+	ClockID    string
 }
 
 func (*PTPSourceObservation) eventData() {}
@@ -428,6 +427,51 @@ type Event struct {
 	WriteToLog bool
 	Reset      bool      // reset data on ptp deletes or process died
 	Data       EventData // typed payload, or nil for reset events
+
+	ProfileGenerationID uint64 `json:"-"`
+}
+
+// ProfileGeneration identifies a profile application's lifetime and cancellation scope.
+type ProfileGeneration struct {
+	GenerationID uint64
+	Context      context.Context
+}
+
+// ID returns zero for standalone producers without a profile generation.
+func (g *ProfileGeneration) ID() uint64 {
+	if g == nil {
+		return 0
+	}
+	return g.GenerationID
+}
+
+// Accepts rejects facts from a different or retired profile generation.
+func (g *ProfileGeneration) Accepts(generation uint64) bool {
+	return generation == g.ID() && g.Active()
+}
+
+// Active reports whether the scope still admits work.
+func (g *ProfileGeneration) Active() bool { return g == nil || g.Context.Err() == nil }
+
+// Stamp attaches the captured identity without changing delivery policy.
+func (g *ProfileGeneration) Stamp(ev Event) Event {
+	ev.ProfileGenerationID = g.ID()
+	return ev
+}
+
+// Send lets retirement release blocking publishers, including process footers.
+func (g *ProfileGeneration) Send(ch chan<- Event, ev Event) {
+	if ch == nil || !g.Active() {
+		return
+	}
+	var done <-chan struct{}
+	if g != nil {
+		done = g.Context.Done()
+	}
+	select {
+	case ch <- g.Stamp(ev):
+	case <-done:
+	}
 }
 
 // ProcessStatusEvent is a process Up/Down event. status is 0 (down) or 1 (up).

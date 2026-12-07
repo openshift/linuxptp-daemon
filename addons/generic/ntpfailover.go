@@ -20,13 +20,14 @@ const (
 )
 
 type ntpFailoverPluginData struct {
-	gnssFailover    bool
-	eventChannel    chan<- event.Event
-	pcfsmState      int
-	pcfsmMutex      sync.Mutex
-	ts2phcTolerance time.Duration
-	startupDelay    time.Duration
-	expiryTime      time.Time
+	gnssFailover      bool
+	eventChannel      chan<- event.Event
+	profileGeneration *event.ProfileGeneration
+	pcfsmState        int
+	pcfsmMutex        sync.Mutex
+	ts2phcTolerance   time.Duration
+	startupDelay      time.Duration
+	expiryTime        time.Time
 }
 
 type ntpFailoverOpts struct {
@@ -84,9 +85,7 @@ func onPTPConfigChangeNtpFailover(data *interface{}, nodeProfile *ptpv1.PtpProfi
 }
 
 func (pd *ntpFailoverPluginData) emitEvent(eventName string) {
-	if pd.eventChannel != nil {
-		pd.eventChannel <- event.PluginEvent("ntpfailover", eventName)
-	}
+	pd.profileGeneration.Send(pd.eventChannel, event.PluginEvent("ntpfailover", eventName))
 }
 
 func processLogNtpFailover(data *interface{}, pname string, log string) string {
@@ -150,11 +149,14 @@ func processLogNtpFailover(data *interface{}, pname string, log string) string {
 	return ret
 }
 
-func setEventChannelNtpFailover(data *interface{}, ch chan<- event.Event) {
+// Bound only after the previous generation's log scanners have finished.
+func setEventChannelNtpFailover(data *interface{}, ch chan<- event.Event, generation *event.ProfileGeneration) {
 	if data != nil {
 		_data := *data
 		var pluginData = _data.(*ntpFailoverPluginData)
 		pluginData.eventChannel = ch
+		pluginData.profileGeneration = generation
+		pluginData.pcfsmState = pcsmsStartupDefault
 	}
 }
 

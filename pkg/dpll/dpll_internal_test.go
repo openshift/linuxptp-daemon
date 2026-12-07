@@ -188,7 +188,7 @@ func TestDpllHoldoverRecovery(t *testing.T) {
 				LocalHoldoverTimeout:   300,
 				MaxInSpecOffset:        1800,
 				dependsOn:              []event.EventSource{event.PTP4l},
-				holdoverCloseCh:        make(chan bool, 1),
+				holdoverStop:           make(chan struct{}),
 				processConfig: config.ProcessConfig{
 					ClockType:    event.TBC,
 					ConfigName:   "test",
@@ -200,7 +200,6 @@ func TestDpllHoldoverRecovery(t *testing.T) {
 			// Enter holdover with a leading PTP source.
 			d.sourceLost = true
 			d.phaseStatus = DPLL_HOLDOVER
-			d.onHoldover = true
 			d.inSpec = true
 			d.state = event.PTP_HOLDOVER
 			d.stateDecision()
@@ -252,9 +251,8 @@ func TestDpllHoldoverOutOfSpecUsesConfiguredBound(t *testing.T) {
 		phaseOffset:            2000, // > package const 1500, < configured 5000
 		LocalMaxHoldoverOffSet: 5000,
 		dependsOn:              []event.EventSource{event.PTP4l},
-		holdoverCloseCh:        make(chan bool, 1),
+		holdoverStop:           make(chan struct{}),
 		inSpec:                 true,
-		onHoldover:             true,
 		state:                  event.PTP_HOLDOVER,
 		processConfig: config.ProcessConfig{
 			ClockType:    event.TBC,

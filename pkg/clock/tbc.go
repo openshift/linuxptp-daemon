@@ -3,15 +3,14 @@ package clock
 import (
 	"fmt"
 	"math"
-	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/alias"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/event"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/ipc"
-	parserconstants "github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/parser/constants"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/pmc"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/protocol"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/utils"
@@ -77,6 +76,7 @@ type TBC struct {
 	sendEvent        func(event.Event)
 	getUtcOffset     func() int
 	pmcClient        pmc.Client
+	pmcWork          sync.WaitGroup
 	syncState        SyncState
 	leadingClockData *LeadingClockParams
 	// configuredLeadingInterface is the profile leadingInterface. It survives
@@ -90,6 +90,7 @@ type TBC struct {
 	// It is only read and written on the serialized state loop.
 	announceToken         uint64
 	ptpSource             *ptpSourceQualification
+	sourceActions         sourceActions
 	controlledPortsConfig string
 	isTTSC                bool
 }
@@ -113,23 +114,6 @@ func NewTBC(cfgName string, getUtcOffset func() int, pmcClient pmc.Client, contr
 		controlledPortsConfig: controlledProfile,
 		isTTSC:                controlledProfile == "",
 	}, nil
-}
-
-// ConfigureSourceQualification installs the upstream policy before processes
-// start. Runtime observations are evaluated only on the clock's event loop.
-func (c *TBC) ConfigureSourceQualification(configuredUpstreamPorts []string, policy utils.QualificationConfig) (uint64, error) {
-	state, err := utils.NewQualificationState(policy)
-	if err == nil && len(configuredUpstreamPorts) == 0 {
-		err = fmt.Errorf("source qualification requires upstream TR ports")
-	}
-	c.ptpSource = nil // Invalid replacements fail closed as well.
-	if err != nil {
-		return 0, err
-	}
-	c.ptpSource = &ptpSourceQualification{
-		state: state, configuredUpstreamPorts: slices.Clone(configuredUpstreamPorts), generation: sourceGeneration.Add(1),
-	}
-	return c.ptpSource.generation, nil
 }
 
 // SetIPC sets the IPC sender function
@@ -165,19 +149,25 @@ func (c *TBC) ClockClass() fbprotocol.ClockClass { return c.syncState.ClockClass
 // GetState returns the current PTP synchronization state.
 func (c *TBC) GetState() event.PTPState { return c.syncState.State }
 
-// SourceQualification returns clock-owned upstream readiness, independently of
-// aggregate InSync. Config aliases do not identify additional upstream inputs.
-func (c *TBC) SourceQualification(cfg string) (event.SourceQualification, bool) {
-	q := c.ptpSource
-	if q == nil || cfg != c.cfgName {
-		return event.SourceQualification{}, false
-	}
-	return event.SourceQualification{SourceType: event.PTP4l, IFace: q.lastSelectedPort, Generation: q.generation,
-		QualificationResult: utils.QualificationResult{Source: q.source(), Qualified: q.state.Qualified()}}, true
-}
+// GetSyncState returns the current verdict on the serialized clock loop.
+func (c *TBC) GetSyncState() SyncState { return c.syncState }
 
 // AddEvent processes an event and updates clock state.
 func (c *TBC) AddEvent(ev event.Event) SyncState {
+	if data, ok := ev.Data.(*event.OffsetData); ok && ev.Source == event.PTP4l && c.ptpSource != nil {
+		offset := *data
+		offset.State = event.PTP_NOTSET
+		if c.ptpSource.observed {
+			offset.State = event.PTP_FREERUN
+			if c.ptpSource.state.Qualified() {
+				offset.State = event.PTP_LOCKED
+			}
+		}
+		ev.Data = &offset
+		if c.ptpSource.lastSelectedPort != "" {
+			ev.IFace = c.ptpSource.lastSelectedPort
+		}
+	}
 	switch ev.Source {
 	case event.SYNCE:
 		c.processSyncE(ev)
@@ -199,47 +189,6 @@ func (c *TBC) AddEvent(ev event.Event) SyncState {
 		c.evaluateState()
 		return c.syncState
 	}
-}
-
-// ObserveSource evaluates a raw observation on the serialized clock loop. The
-// last selected port remains identifiable during loss; availability is separate.
-func (c *TBC) ObserveSource(ev event.Event, observation *event.PTPSourceObservation) event.SourceQualification {
-	q := c.ptpSource
-	if q == nil || ev.Source != event.PTP4l || ev.CfgName != c.cfgName || observation.Generation != q.generation {
-		return event.SourceQualification{}
-	}
-	var result utils.QualificationResult
-	switch {
-	case observation.SourceLost:
-		q.available = false
-		result = q.state.Reset()
-	case observation.PortRole != nil:
-		role := *observation.PortRole
-		if !slices.Contains(q.configuredUpstreamPorts, ev.IFace) || role == parserconstants.PortRoleUnknown {
-			return event.SourceQualification{}
-		}
-		if role == parserconstants.PortRoleSlave {
-			if q.lastSelectedPort == ev.IFace && q.available {
-				return event.SourceQualification{}
-			}
-			q.lastSelectedPort, q.available = ev.IFace, true
-			// Old upstream details must not masquerade as a still-locked source.
-			d := c.GetData(event.PTP4l)
-			d.Details, d.Window = nil, utils.NewWindow(event.WindowSize)
-		} else if q.lastSelectedPort == ev.IFace && q.available {
-			q.available = false
-		} else {
-			return event.SourceQualification{}
-		}
-		result = q.state.Reset()
-	default:
-		if observation.ServoState == "" || (ev.IFace != "" && ev.IFace != "master" && ev.IFace != q.lastSelectedPort) {
-			return event.SourceQualification{}
-		}
-		result = q.state.Evaluate(utils.QualificationSample{Source: q.source(), Offset: observation.Offset, ServoState: observation.ServoState,
-			SourceAvailable: q.available && (observation.ServoState == "s2" || observation.ServoState == "s3")})
-	}
-	return event.SourceQualification{SourceType: event.PTP4l, IFace: q.lastSelectedPort, Generation: q.generation, QualificationResult: result}
 }
 
 func (c *TBC) evaluateState() {
@@ -429,12 +378,18 @@ func (c *TBC) Reset() {
 	c.ResetSource("")
 }
 
+// WaitPMC joins detached PMC calls after the manager stops admitting events.
+func (c *TBC) WaitPMC() { c.pmcWork.Wait() }
+
 // ResetSource invalidates the upstream publisher only for PTP/all-source resets.
 func (c *TBC) ResetSource(source event.EventSource) {
 	c.resetAggregate()
-	if q := c.ptpSource; q != nil && (source == "" || source == event.PTP4l) {
-		q.state.Reset()
-		q.lastSelectedPort, q.available, q.generation = "", false, sourceGeneration.Add(1)
+	if qlf := c.ptpSource; qlf != nil && (source == "" || source == event.PTP4l) {
+		qlf.resetGeneration()
+		c.sourceActions.mu.Lock()
+		c.sourceActions.pending = nil
+		c.sourceActions.mu.Unlock()
+		qlf.lastSelectedPort = ""
 	}
 }
 
@@ -461,7 +416,7 @@ func (c *TBC) updateUpstreamParentDataSet(parentDS protocol.ParentDataSet) {
 
 func (c *TBC) updateDownstreamData(cfgName string) {
 	if c.syncState.State != event.PTP_LOCKED {
-		c.announceLocalData(cfgName)
+		c.announceLocalData()
 		return
 	}
 	// Advance the token so this request supersedes any downstream fetch already
@@ -469,13 +424,14 @@ func (c *TBC) updateDownstreamData(cfgName string) {
 	// token and be dropped before it touches the controlled ports. The token is
 	// captured on-loop here; the goroutine never reads it.
 	c.announceToken = nextAnnounceToken()
-	go c.downstreamAnnounceIWF(cfgName, c.announceToken)
+	token := c.announceToken
+	c.pmcWork.Go(func() { c.downstreamAnnounceIWF(cfgName, token) })
 }
 
 // Implements Rec. ITU-T G.8275 (2024) Amd. 1 (08/2024)
 // Table VIII.3 − T-BC-/ T-BC-P/ T-BC-A Announce message contents
 // for free-run (acquiring), holdover within / out of the specification
-func (c *TBC) announceLocalData(cfgName string) {
+func (c *TBC) announceLocalData() {
 	clockID := c.leadingClockData.clockID
 	controlledPortsConfig := c.controlledPortsConfig
 	downstreamTimeProperties := c.leadingClockData.downstreamTimeProperties
@@ -486,11 +442,11 @@ func (c *TBC) announceLocalData(cfgName string) {
 		StepsRemoved:        0,
 	}
 	glog.Infof("EGP %++v", egp)
-	go func() {
+	c.pmcWork.Go(func() {
 		if err := c.pmcClient.SetExternalGMPropertiesNP(controlledPortsConfig, egp); err != nil {
 			glog.Errorf("Failed to set external GM properties: %v", err)
 		}
-	}()
+	})
 	gs := protocol.GrandmasterSettings{
 		ClockQuality: fbprotocol.ClockQuality{
 			ClockClass:              clockClass,
@@ -529,16 +485,11 @@ func (c *TBC) announceLocalData(cfgName string) {
 
 	default:
 	}
-	go func() {
+	c.pmcWork.Go(func() {
 		if err := c.pmcClient.SetGMSettings(controlledPortsConfig, gs); err != nil {
 			glog.Errorf("Failed to set GM settings: %v", err)
 		}
-	}()
-	go func() {
-		if err := c.pmcClient.SetGMSettings(cfgName, gs); err != nil {
-			glog.Errorf("Failed to set GM settings: %v", err)
-		}
-	}()
+	})
 }
 
 // downstreamAnnounceIWF fetches the upstream parent/time/current datasets via PMC and posts them back to the
@@ -666,17 +617,10 @@ func (c *TBC) inSyncCondition() bool {
 }
 
 func (c *TBC) isSourceLostBC() bool {
-	ptpLost := true
+	ptpLost := c.ptpSource == nil || !c.ptpSource.state.Qualified()
 	dpllLost := false
 	dpllLostIface := ""
 	for _, d := range c.data {
-		if d.ProcessName == event.PTP4l {
-			for _, dd := range d.Details {
-				if dd.State == event.PTP_LOCKED {
-					ptpLost = false
-				}
-			}
-		}
 		if d.ProcessName == event.DPLL {
 			glog.V(14).Infof("isSourceLostBC[%s]", c.cfgName)
 			for _, dd := range d.Details {

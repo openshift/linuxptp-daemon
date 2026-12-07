@@ -1,10 +1,15 @@
 package daemon
 
 import (
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"strings"
+	"syscall"
+
+	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/utils"
 )
 
 // ProcessCmd is the interface used by run()/Stop() on types that exec a child.
@@ -51,6 +56,18 @@ func (e *ExecCmd) Pid() int { return e.cmd.Process.Pid }
 
 // Signal sends a signal to the running command process.
 func (e *ExecCmd) Signal(sig os.Signal) error { return e.cmd.Process.Signal(sig) }
+
+func terminateChild(name string, cmd ProcessCmd) error {
+	err := cmd.Signal(syscall.SIGTERM)
+	if errors.Is(err, os.ErrProcessDone) {
+		return nil
+	}
+	// Stop may run inside an event handler; the run goroutine still owns Wait.
+	utils.KillAfterGrace(fmt.Sprintf("%s (PID %d)", name, cmd.Pid()), func() error {
+		return cmd.Signal(syscall.SIGKILL)
+	})
+	return err
+}
 
 // Clone creates a copy of the ExecCmd with the same command.
 func (e *ExecCmd) Clone() ProcessCmd {
