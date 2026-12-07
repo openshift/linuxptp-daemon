@@ -29,6 +29,7 @@ import (
 	ptpv2alpha1 "github.com/k8snetworkplumbingwg/ptp-operator/api/v2alpha1"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apiextensions "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
@@ -598,6 +599,16 @@ func Test_applyProfile_DualNICBCHA_ReapplyTransitions(t *testing.T) {
 	t.Cleanup(PTPHAMetrics.Reset)
 	ct.pm.clockMgr.SetHAMetric(PTPHAMetrics)
 
+	// Production metric retirement (deleteOsClockStateMetrics) keys its
+	// PTPHAMetrics deletes on the package-global NodeName, while the composite
+	// clock sets the gauge under clockmgr's node name ("test-node"). Align the
+	// global NodeName so the retirement delete targets the same series the test
+	// observes - otherwise the removed-member assertion below could not tell a
+	// successful production cleanup apart from a missing one.
+	origNodeName := NodeName
+	NodeName = nodeName
+	t.Cleanup(func() { NodeName = origNodeName })
+
 	dn := NewDaemonForTests(&ReadyTracker{}, ct.pm)
 	t.Cleanup(dn.cancel)
 	dn.ptpUpdate = &LinuxPTPConfUpdate{}
@@ -649,8 +660,9 @@ func Test_applyProfile_DualNICBCHA_ReapplyTransitions(t *testing.T) {
 		haCfg := cfgName(event.Phc2SysProcessName, "ha")
 		require.NotEmpty(t, haCfg, "HA phc2sys process must exist to select a source")
 		gen := dn.profileGeneration
-		// Clear stale series so the gauge reflects only this selection.
-		PTPHAMetrics.Reset()
+		// Deliberately do not reset PTPHAMetrics here: the gauge must carry state
+		// across applies so the removed-member assertion can observe whether
+		// production retirement cleared the previous active member's series.
 		ct.pm.clockMgr.ProcessEvent(gen.Stamp(event.Event{
 			Source: event.PTP4l, CfgName: memberCfg, IFace: iface, ClockType: event.BC,
 			Data: &event.OffsetData{Offset: 10},
@@ -663,6 +675,28 @@ func Test_applyProfile_DualNICBCHA_ReapplyTransitions(t *testing.T) {
 
 	haStatus := func(profile string) float64 {
 		return testutil.ToFloat64(PTPHAMetrics.WithLabelValues(event.Phc2SysProcessName, nodeName, profile))
+	}
+
+	// haSeries collects the openshift_ptp_ha_profile_status series currently held
+	// by the gauge, keyed by profile. Unlike haStatus it never creates a missing
+	// series (WithLabelValues would re-materialize a deleted series at zero), so a
+	// profile absent from the returned map means production retirement deleted it.
+	haSeries := func() map[string]float64 {
+		t.Helper()
+		ch := make(chan prometheus.Metric, 16)
+		PTPHAMetrics.Collect(ch)
+		close(ch)
+		out := map[string]float64{}
+		for m := range ch {
+			var metric dto.Metric
+			require.NoError(t, m.Write(&metric))
+			for _, lp := range metric.GetLabel() {
+				if lp.GetName() == "profile" {
+					out[lp.GetValue()] = metric.GetGauge().GetValue()
+				}
+			}
+		}
+		return out
 	}
 
 	// Phase 1: two healthy members. The HA clock is composed from both, each member
@@ -693,8 +727,10 @@ func Test_applyProfile_DualNICBCHA_ReapplyTransitions(t *testing.T) {
 	require.NotEmpty(t, survivorCfg, "survivor bc2 must still have a ptp4l process")
 	assert.Contains(t, haClk.ConfigNames(), survivorCfg, "HA clock must now compose only the survivor bc2")
 	electActive("bc2", "ens2f0")
-	assert.Equal(t, float64(1), haStatus("bc2"), "survivor bc2 must be elected active after bc1 is removed (OCPBUGS-149646)")
-	assert.Equal(t, float64(0), haStatus("bc1"), "removed member bc1 must not be reported active")
+	series := haSeries()
+	assert.Equal(t, float64(1), series["bc2"], "survivor bc2 must be elected active after bc1 is removed (OCPBUGS-149646)")
+	_, bc1Present := series["bc1"]
+	assert.False(t, bc1Present, "removed member bc1's HA status series must be cleared by production retirement, not left stale (OCPBUGS-149646)")
 
 	// Phase 3 (2->0): re-establish both members, then remove both in a single
 	// transition while an unrelated standalone profile stays configured. The guard
