@@ -6,7 +6,7 @@
 
 A Telecom Boundary Clock (T-BC) node can be configured with two upstream PTP ports facing
 two independent grandmaster sources. One port is the active upstream reference (SLAVE); the
-other is the standby backup (LISTENING or MASTER, depending on BMCA outcome). When the active
+other is the standby backup (PASSIVE, LISTENING or MASTER, depending on BMCA outcome). When the active
 upstream link fails, ptp4l performs automatic failover to the backup port. When the original
 link recovers, ptp4l reinstates it as the active SLAVE.
 
@@ -39,8 +39,7 @@ instance (`00-tbc-tt`) runs in Boundary Clock mode (`clock_type BC`) with all po
 ### Normal Operation
 
 ptp4l runs BMCA across both upstream ports. The port with the better upstream clock wins
-SLAVE; the other port transitions to MASTER (serving as a local reference backup) or
-LISTENING, depending on the upstream clock quality.
+SLAVE; the other port can be PASSIVE, MASTER, or LISTENING, depending on the BMCA outcome.
 
 In the observed configuration:
 
@@ -51,8 +50,10 @@ In the observed configuration:
 
 ### Failover (Active Upstream Link Down)
 
-When `eno8303` loses its link, ptp4l transitions the backup port through the IEEE 1588 BMCA
-states ((MASTER - optional) → LISTENING → UNCALIBRATED → SLAVE) before it takes over as the active reference:
+When `eno8303` loses its link, ptp4l can select the backup as the new reference, for example
+by transitioning it from PASSIVE → UNCALIBRATED → SLAVE. If the servo remains synchronized,
+this switch is hitless: the clock stays LOCKED, qualification and filters are retained, and
+the DPLL input is not reconfigured. Port-role metrics follow the new port states.
 
 ![Failover transition — T-GM 2 progressing through BMCA states](tbc-dual-upstream-transition.png)
 
@@ -66,14 +67,28 @@ then `maxOffsetThreshold`, then the daemon's default (100 ns, or 1000 ns with
 NTP failover). `ptpSourceUseS3: false` selects offset mode. Controlled TT-only
 profiles and HA system-clock profiles have no independent TR qualification policy.
 
-When the new TR port is qualified, DPLL input is enabled.
-After DPLL locks and all offsets in the system are qualified, backup state is reached.
+At startup or after an actual source loss, a selected TR source must reach at least `s2` and
+pass qualification before DPLL input is enabled. The T-BC enters LOCKED after the DPLL locks
+and the system offsets meet the in-sync conditions. No requalification is needed for a
+hitless switch between upstream ports.
+
+A locked T-BC enters holdover when A-BMCA selects the local clock as best master, as shown by
+`selected local clock ... as best master`, subject to the configured holdover rules. Source
+disqualification also causes holdover when its absolute offset is at or below
+`localMaxHoldoverOffset`; above that limit the clock enters FREERUN. Independent DPLL and
+holdover timeout rules continue to apply.
+
+The averaged ptp4l offset contributes to the worst-offset in-sync check and aggregate offset
+reporting, but does not independently trigger FREERUN. In S3 mode, a source can remain
+qualified even when that average exceeds the holdover limit.
+
+The TR ptp4l instance must emit the local-clock selection message to the daemon.
 
 ![Backup operation — T-GM 1 down, T-GM 2 active as SLAVE](tbc-dual-upstream-backup.png)
 
 ### Recovery (Active Upstream Link Restored)
 
-Recovery starts when the original TR ports regains the adjacency to its reference. The operation order is the same: A-BMCA selects the new TR port and a brief holdover while the system stabilizes.
+When the original TR port regains its reference, A-BMCA can switch back hitlessly under the same conditions, without entering holdover or resetting qualification.
 ---
 
 ## Configuration
@@ -93,6 +108,8 @@ The dual-upstream T-BC requires two PTP profiles in a single `PtpConfig` resourc
 - `clock_type BC` — runs as Boundary Clock
 - `masterOnly 1` on all downstream interfaces
 - `ptpSettings.controllingProfile: 01-tbc-tr` — links this profile to the upstream receiver
+
+NOTE: Interface names might be different on different platforms and kernel versions
 
 ```yaml
 apiVersion: ptp.openshift.io/v1
@@ -234,7 +251,16 @@ spec:
       # Default Data Set
       #
       twoStepFlag 1
+      # IEEE 1588 defines slaveOnly behavior as follows:
+      ## Ordinary Clock scope: Under Subclause 9.2.2.1, an Ordinary Clock (which
+      ### has a single PTP Port) may be a slave-only PTP Instance, configured via
+      ### defaultDS.slaveOnly (TRUE) or implementation-specific means.
+      ## Boundary Clock restriction: Under Subclause 9.2.3, a Boundary Clock (which
+      ### has multiple PTP Ports) shall not be a slave-only PTP Instance.
       slaveOnly 0
+      # To prevent other ports from entering PS_MASTER / TIME_TRANSMITTER in
+      # G.8275.x profile, use "notServer 1". Make sure your ptp4l version supports it
+      # notServer 1
       priority1 128
       priority2 128
       domainNumber 24
@@ -320,7 +346,8 @@ spec:
       delay_filter_length 10
       egressLatency 0
       ingressLatency 0
-      boundary_clock_jbod 1
+      # JBOD must be 0 to support hitless A-BMCA
+      boundary_clock_jbod 0
       #
       # Clock description
       #
@@ -425,7 +452,7 @@ Expected output during normal operation:
 ```
 # HELP openshift_ptp_interface_role 0 = PASSIVE, 1 = SLAVE, 2 = MASTER, 3 = FAULTY, 4 = UNKNOWN, 5 = LISTENING
 openshift_ptp_interface_role{iface="eno8303",...,process="ptp4l"} 1
-openshift_ptp_interface_role{iface="eno8403",...,process="ptp4l"} 2
+openshift_ptp_interface_role{iface="eno8403",...,process="ptp4l"} 0
 ```
 
 To observe the ptp4l port state transitions in real time:
@@ -465,20 +492,12 @@ oc -c linuxptp-daemon-container logs ds/linuxptp-daemon \
 | `SLAVE to PRE_MASTER` | MASTER (2) | BMCA re-selects this port as master |
 | `SLAVE to FAULTY on FAULT_DETECTED` | FAULTY (3) | Explicit link/protocol fault |
 | `FAULT_DETECTED` / `SYNCHRONIZATION_FAULT` | FAULTY (3) | Explicit fault |
-| `SLAVE to UNCALIBRATED` | FAULTY (3) | Active-port fault preamble |
+| `SLAVE to UNCALIBRATED` | LISTENING (5) | Active port is re-evaluating |
 | `MASTER to UNCALIBRATED on RS_SLAVE` | LISTENING (5) | BMCA re-evaluation (not a fault) |
+| `PASSIVE to UNCALIBRATED on RS_SLAVE` | LISTENING (5) | Backup port is being selected |
 | `LISTENING to UNCALIBRATED on RS_SLAVE` | LISTENING (5) | BMCA re-evaluation (not a fault) |
 | `FAULTY to LISTENING` | LISTENING (5) | Port recovered from fault |
 | `INITIALIZING to LISTENING` | LISTENING (5) | Port initialized |
 
 ---
 
-<!-- TODO: verify interface names (eno8303, eno8403, eno8703, eno8503, enp108s0f0, enp108s0f1, enp110s0f0, enp110s0f1) are correct for all target platforms or add a note that they are platform-specific -->
-
-<!-- TODO: add a "Limitations and Known Issues" section once OCPBUGS-111881 is fully resolved and verified across all supported hardware variants -->
-
-<!-- TODO: add a "Supported Hardware" section listing which NIC + platform combinations have been validated (e.g. Intel E830 on Dell XR8720t) -->
-
-## Related Resources
-
-- Bug fix: OCPBUGS-111881 — stale `openshift_ptp_interface_role` metrics in dual-upstream T-BC

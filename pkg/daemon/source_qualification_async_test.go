@@ -171,7 +171,7 @@ func TestSourceLossReachesClockWhileHardwareIsBlocked(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		p.processOutput(sourceLine("port 1: SLAVE to MASTER on ANNOUNCE_RECEIPT_TIMEOUT_EXPIRES"))
+		p.processOutput(sourceLine("selected local clock b4e9b8.fffe.5ec390 as best master"))
 	}()
 	select {
 	case <-done:
@@ -218,9 +218,8 @@ func TestAggregateRecoveryFollowsDPLLNotHardwareResult(t *testing.T) {
 	})
 }
 
-func TestSelectedPortLossImmediatelyUpdatesAggregate(t *testing.T) {
-	// Start with healthy PTP/DPLL data, then lose the selected port. The clock
-	// must enter holdover immediately and queue the loss action in order.
+func TestLocalClockSelectionImmediatelyUpdatesAggregate(t *testing.T) {
+	// A port change alone is hitless; local-clock selection immediately queues loss.
 	p, cm := newSourceTestProcess(t)
 	var mu sync.Mutex
 	var actions []bool
@@ -245,8 +244,12 @@ func TestSelectedPortLossImmediatelyUpdatesAggregate(t *testing.T) {
 	require.Equal(t, event.PTP_LOCKED, qualificationSnapshot(t, p, cm).ClockStates[sourceTestConfig])
 	p.processOutput(sourceLine("port 1: SLAVE to MASTER on ANNOUNCE_RECEIPT_TIMEOUT_EXPIRES"))
 	stats := qualificationSnapshot(t, p, cm)
+	require.True(t, stats.SourceQualified[sourceTestConfig])
+	require.Equal(t, event.PTP_LOCKED, stats.ClockStates[sourceTestConfig])
+	p.processOutput(sourceLine("selected local clock b4e9b8.fffe.5ec390 as best master"))
+	stats = qualificationSnapshot(t, p, cm)
 	require.False(t, stats.SourceQualified[sourceTestConfig])
-	require.Equal(t, event.PTP_HOLDOVER, stats.ClockStates[sourceTestConfig], "port loss must not wait for another offset")
+	require.Equal(t, event.PTP_HOLDOVER, stats.ClockStates[sourceTestConfig], "local selection must not wait for another offset")
 	mu.Lock()
 	defer mu.Unlock()
 	require.Equal(t, []bool{false, true, false}, actions)
@@ -289,7 +292,7 @@ func TestPtp4lExitDrainsSourceActionsBeforePinReset(t *testing.T) {
 		require.Equal(t, tbcHoldoverEntryHook, <-calls)
 		require.Equal(t, tbcHoldoverExitHook, <-calls)
 
-		cmd.SendLine(sourceLine("port 1: SLAVE to MASTER on ANNOUNCE_RECEIPT_TIMEOUT_EXPIRES"))
+		cmd.SendLine(sourceLine("selected local clock b4e9b8.fffe.5ec390 as best master"))
 		qualify() // Queue a loss and another enable behind the blocked enable.
 		old, ok := cm.SourceQualification(p.configName)
 		require.True(t, ok && old.Qualified)

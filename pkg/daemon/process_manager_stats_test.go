@@ -221,9 +221,8 @@ func TestRetirementStopsAllProcessesBeforeWaiting(t *testing.T) {
 		release := sync.OnceFunc(func() { close(slow.release) })
 		defer release()
 		dependent := &stubProcess{name: "dependent"}
-		parent := &stubProcess{name: "parent", deps: []process.Process{dependent, slow}}
 		other := &stubProcess{name: "other"}
-		pm := &ProcessManager{process: []process.Process{parent, other},
+		pm := &ProcessManager{process: []process.Process{dependent, slow, other},
 			clockMgr: clockmgr.Init("test", nil, nil, nil, nil, nil)}
 		pm.installProfileGeneration(generation)
 		dn := &Daemon{profileGeneration: generation, cancelProfileGeneration: cancel, processManager: pm, readyTracker: &ReadyTracker{}}
@@ -237,10 +236,9 @@ func TestRetirementStopsAllProcessesBeforeWaiting(t *testing.T) {
 		default:
 			t.Fatal("the slow stop was not called")
 		}
-		require.Equal(t, 1, dependent.Stops(), "another dependent must not wait for the stuck stop")
-		require.Equal(t, 1, parent.Stops(), "the parent must also be stopped")
+		require.Equal(t, 1, dependent.Stops(), "another process must not wait for the stuck stop")
 		require.Equal(t, 1, other.Stops(), "other processes must also be stopped")
-		require.Len(t, pm.process, 2, "a timeout must not release the old graph")
+		require.Len(t, pm.process, 3, "a timeout must not release the old graph")
 		release()
 		require.NoError(t, dn.retireProfile())
 		require.Equal(t, 1, slow.Stops())

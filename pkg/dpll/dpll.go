@@ -290,11 +290,6 @@ func (d *DpllConfig) ClockType() event.ClockType {
 	return d.processConfig.ClockType
 }
 
-// DependentProcesses returns processes that depend on DpllConfig.
-func (d *DpllConfig) DependentProcesses() []process.Process {
-	return []process.Process{}
-}
-
 // Stopped ... stopped
 func (d *DpllConfig) Stopped() bool {
 	st := d.State()

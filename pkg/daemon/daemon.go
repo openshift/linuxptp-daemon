@@ -69,9 +69,6 @@ const (
 	TGM                             = "T-GM"
 	PtpSecretMountDir               = "/etc/ptp-secret-mount/"
 	ChronydSocketPath               = "/tmp/chrony/chronyd.sock"
-	// Offset filter size is hardcoded to 64 for now. It covers 4 seconds with reporting rate 16x/second.
-	// TODO: consider making it configurable
-	offsetFilterSize = 64
 	// defaultPtp4lOffsetEventWindowSize is the sliding window size for averaging ptp4l offsets
 	// before sending them to the T-BC state machine. The window should cover ~1 second of
 	// offset data. Set via PtpSettings["ptp4lOffsetEventWindowSize"]. Tune according to
@@ -116,8 +113,6 @@ var ptpTmpFiles = []string{
 	event.ChronydProcessName,
 	pmcSocketName,
 }
-
-var vTbcHasHardwareConfig = false
 
 // Daemon is the main structure for linuxptp instance.
 // It contains all the necessary data to run linuxptp instance.
@@ -663,14 +658,29 @@ func NewProfileTopology(nodeProfiles []ptpv1.PtpProfile) (ProfileTopology, error
 		}
 	}
 
+	// Drop HA member references whose profile is no longer applied instead of
+	// failing the whole apply. A member's PtpConfig can be emptied at runtime
+	// while the HA CR still lists it under haProfiles; aborting here would tear
+	// down every process and leave no profile active (OCPBUGS-149646). This
+	// mirrors assembleHAClock, which already skips absent members and composes
+	// the HA clock from the survivors.
 	seen := slices.Collect(maps.Keys(result.profileRunID))
-	for _, haMember := range result.haMembers {
-		var missing []string
-		if !slices.Contains(seen, haMember) {
-			missing = append(missing, haMember)
+	if len(result.haMembers) > 0 {
+		survivors := make([]string, 0, len(result.haMembers))
+		var dropped []string
+		for _, haMember := range result.haMembers {
+			if slices.Contains(seen, haMember) {
+				survivors = append(survivors, haMember)
+			} else {
+				dropped = append(dropped, haMember)
+			}
 		}
-		if len(missing) > 0 {
-			return ProfileTopology{}, fmt.Errorf("HA Profile %s is missing the following referenced profiles: %s", result.haProfile, strings.Join(missing, ", "))
+		if len(dropped) > 0 {
+			glog.Warningf("HA profile %s references member profiles not found in any applied PtpConfig; dropping them: %s", result.haProfile, strings.Join(dropped, ", "))
+		}
+		result.haMembers = survivors
+		if len(survivors) == 0 {
+			glog.Warningf("HA profile %s has no surviving member profiles; phc2sys for the HA profile will not start", result.haProfile)
 		}
 	}
 
@@ -929,7 +939,7 @@ func (dn *Daemon) applyNodePTPProfiles() (applyErr error) {
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	if topology.haProfile != "" {
+	if topology.haProfile != "" && len(topology.haMembers) > 0 {
 		if err = dn.assembleHAClock(topology.haProfile, topology.haMembers, &topology); err != nil {
 			return fmt.Errorf("failed to assemble HA clock for profile %s: %w", topology.haProfile, err)
 		}
@@ -1107,12 +1117,10 @@ func (dn *Daemon) createProcesses(runID int, nodeProfile *ptpv1.PtpProfile, topo
 		}
 		glog.Infof("Processing %s for profile %s with opts: %s", pProcess, *nodeProfile.Name, *configOpts)
 
-		var dprocess process.Process
-		var err error
+		var dprocesses []process.Process
 		switch pProcess {
 		case event.Ptp4lProcessName:
-			var ptpProc *ptpProcess
-			ptpProc, err = NewPtp4lProcess(env)
+			ptpProc, err := NewPtp4lProcess(env)
 			if err != nil {
 				return fmt.Errorf("failed to create ptp4l: %w", err)
 			}
@@ -1126,49 +1134,65 @@ func (dn *Daemon) createProcesses(runID int, nodeProfile *ptpv1.PtpProfile, topo
 				// TODO addScheduling
 				pmcProcess := NewPMCProcess(runID, dn.processManager.eventsIn, clockType, nodeProfile, time.Duration(dn.pmcPollInterval)*time.Second)
 				pmcProcess.profileGeneration = dn.profileGeneration
-				ptpProc.depProcess = append(ptpProc.depProcess, pmcProcess)
+				dprocesses = append(dprocesses, pmcProcess)
 			}
-			dprocess = ptpProc
+			dprocesses = append(dprocesses, ptpProc)
 		case event.Phc2SysProcessName:
 			osFilter := osClockFilterConfig(nodeProfile)
 			dn.processManager.clockMgr.ConfigureOSClockFilter(osFilter)
 			if clockType == event.TBC && nodeProfile.PtpSettings["controllingProfile"] == "" {
 				updateOSClockThresholdMetrics(Threshold, NodeName, *nodeProfile.Name, osFilter)
 			}
-			dprocess, err = NewPhc2sysProcess(env)
+			proc, err := NewPhc2sysProcess(env)
+			if err != nil {
+				return err
+			}
+			dprocesses = append(dprocesses, proc)
 		case event.Ts2PhcProcessName:
 			if manager := leap.GetManager(); manager != nil {
 				manager.SetPtp4lConfigPath(clockCfgName(runID))
 			}
-			var ts2phcProc *ptpProcess
-			ts2phcProc, err = NewTs2phcProcess(env)
+			ts2phcProc, err := NewTs2phcProcess(env)
 			if err != nil {
 				return err
 			}
 
 			if clockType == event.GM {
 				// If a HardwareConfig defines a GNSS source, locate the serial port and any GNSS initialization commands.
-				if err = dn.setupGPSDAndGPSPipe(nodeProfile, ts2phcProc); err != nil {
-					return err
+				gnssProcesses, gnssErr := dn.setupGPSDAndGPSPipe(nodeProfile, ts2phcProc)
+				if gnssErr != nil {
+					return gnssErr
 				}
+				dprocesses = append(dprocesses, gnssProcesses...)
 			}
-			err = dn.setupDPLL(nodeProfile, clockType, ts2phcProc)
-			dprocess = ts2phcProc
+			dpllProcesses, err := dn.setupDPLL(nodeProfile, clockType, ts2phcProc)
+			if err != nil {
+				return err
+			}
+			dprocesses = append(dprocesses, dpllProcesses...)
+			dprocesses = append(dprocesses, ts2phcProc)
 		case event.Synce4lProcessName:
-			dprocess, err = NewSyncEProcess(env)
+			proc, err := NewSyncEProcess(env)
+			if err != nil {
+				return err
+			}
+			dprocesses = append(dprocesses, proc)
 		case event.ChronydProcessName:
-			dprocess, err = NewChronydProcess(env)
+			proc, err := NewChronydProcess(env)
+			if err != nil {
+				return err
+			}
+			dprocesses = append(dprocesses, proc)
 		}
 
-		if err != nil {
-			return err
-		}
-		if dprocess == nil {
+		if len(dprocesses) == 0 {
 			continue
 		}
 		printNodeProfile(nodeProfile)
-		dn.processManager.process = append(dn.processManager.process, dprocess)
-		glog.Infof("Added %s process to process manager for profile %s", pProcess, *nodeProfile.Name)
+		dn.processManager.process = append(dn.processManager.process, dprocesses...)
+		for _, proc := range dprocesses {
+			glog.Infof("Added process %s[%s] to process manager for profile %s", proc.Name(), proc.ConfigName(), *nodeProfile.Name)
+		}
 	}
 	return nil
 }
@@ -1332,13 +1356,13 @@ func processConfigFor(dprocess *ptpProcess, clockType event.ClockType, eventCh c
 	return cfg
 }
 
-func (dn *Daemon) setupGPSDAndGPSPipe(nodeProfile *ptpv1.PtpProfile, dprocess *ptpProcess) error {
+func (dn *Daemon) setupGPSDAndGPSPipe(nodeProfile *ptpv1.PtpProfile, dprocess *ptpProcess) ([]process.Process, error) {
 	var gnssInitConfig *ublox.InitConfig
 	if nodeProfile.Name != nil && dn.hardwareConfigManager.ReadyHardwareConfigForProfile(*nodeProfile.Name) {
 		gnssPort, gnssErr := dn.hardwareConfigManager.GetGNSSSerialPort(nodeProfile)
 		if gnssErr != nil {
 			if dn.hardwareConfigManager.HasExplicitGNSSMatcher(nodeProfile) {
-				return fmt.Errorf("HardwareConfig GNSS selector failed; refusing to start GPSD with a fallback device: %w", gnssErr)
+				return nil, fmt.Errorf("HardwareConfig GNSS selector failed; refusing to start GPSD with a fallback device: %w", gnssErr)
 			}
 			glog.Warningf("HardwareConfig GNSS device detection failed: %v", gnssErr)
 		} else if gnssPort != "" {
@@ -1381,12 +1405,10 @@ func (dn *Daemon) setupGPSDAndGPSPipe(nodeProfile *ptpv1.PtpProfile, dprocess *p
 	}
 
 	gpsdProcess := NewGpsdProcess(dprocess.gnssSerialPort, gmInterface, dprocess.messageTag, gnssInitConfig, gnssResultsFn, nodeProfile, dn.processManager.eventsIn, processConfigFor(dprocess, dprocess.clockType, dn.processManager.eventsIn))
-	dprocess.depProcess = append(dprocess.depProcess, gpsdProcess)
 
 	// init gpspipe
 	gpsPipeProcess := NewGpsPipeProcess(dprocess.messageTag, nodeProfile, dn.processManager.eventsIn, dprocess.configName)
 	gpsPipeProcess.(*GpsPipe).profileGeneration = dn.profileGeneration
-	dprocess.depProcess = append(dprocess.depProcess, gpsPipeProcess)
 
 	// Ts2phc startup condition
 	dprocess.conditions = map[process.Action]process.Condition{
@@ -1395,11 +1417,12 @@ func (dn *Daemon) setupGPSDAndGPSPipe(nodeProfile *ptpv1.PtpProfile, dprocess *p
 			ConfigName: dprocess.configName,
 		},
 	}
-	return nil
+
+	return []process.Process{gpsdProcess, gpsPipeProcess}, nil
 }
 
-func (dn *Daemon) setupDPLL(nodeProfile *ptpv1.PtpProfile, clockType event.ClockType, dprocess *ptpProcess) error {
-	// TODO: Try to inject DPLL depProcess via plugin ?
+func (dn *Daemon) setupDPLL(nodeProfile *ptpv1.PtpProfile, clockType event.ClockType, dprocess *ptpProcess) ([]process.Process, error) {
+	// TODO: Try to inject DPLL processes via plugin ?
 	var localMaxHoldoverOffSet uint64 = dpll.LocalMaxHoldoverOffSet
 	var localHoldoverTimeout uint64 = dpll.LocalHoldoverTimeout
 	var maxInSpecOffset uint64 = dpll.MaxInSpecOffset
@@ -1411,7 +1434,7 @@ func (dn *Daemon) setupDPLL(nodeProfile *ptpv1.PtpProfile, clockType event.Clock
 	if found1 {
 		inSyncConditionTh, err = strconv.ParseUint(sInSyncConditionTh, 0, 64)
 		if err != nil {
-			return fmt.Errorf("failed to parse inSyncConditionThreshold: %s", err)
+			return nil, fmt.Errorf("failed to parse inSyncConditionThreshold: %s", err)
 		}
 	}
 
@@ -1419,7 +1442,7 @@ func (dn *Daemon) setupDPLL(nodeProfile *ptpv1.PtpProfile, clockType event.Clock
 	if found2 {
 		inSyncConditionTimes, err = strconv.ParseUint(sInSyncConditionTim, 0, 64)
 		if err != nil {
-			return fmt.Errorf("failed to parse inSyncConditionTimes: %s", err)
+			return nil, fmt.Errorf("failed to parse inSyncConditionTimes: %s", err)
 		}
 	}
 
@@ -1439,6 +1462,8 @@ func (dn *Daemon) setupDPLL(nodeProfile *ptpv1.PtpProfile, clockType event.Clock
 	} else {
 		interfacesToUse = dprocess.ifaces
 	}
+
+	dpllDaemonList := []process.Process{}
 
 	for _, iface := range interfacesToUse {
 		var eventSource []event.EventSource
@@ -1540,10 +1565,10 @@ func (dn *Daemon) setupDPLL(nodeProfile *ptpv1.PtpProfile, clockType event.Clock
 			dpllDaemon.SetHardwareConfigHandler(func(devices []*dpllnl.DoDeviceGetReply) error {
 				return dn.hardwareConfigManager.ProcessDPLLDeviceNotifications(devices)
 			})
-			dprocess.depProcess = append(dprocess.depProcess, dpllDaemon)
+			dpllDaemonList = append(dpllDaemonList, dpllDaemon)
 		}
 	}
-	return nil
+	return dpllDaemonList, nil
 }
 
 // GetPhaseOffsetPinFilter returns a map of phase offset pin filters from the node profile.

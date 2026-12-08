@@ -52,9 +52,6 @@ func (pm *ProcessManager) findProcessesByName(name string) []process.Process {
 
 func (pm *ProcessManager) forEachProcess(fn func(process.Process)) {
 	for _, p := range pm.process {
-		for _, d := range p.DependentProcesses() {
-			fn(d)
-		}
 		fn(p)
 	}
 }
@@ -401,11 +398,6 @@ func (pm *ProcessManager) findProcess(ev event.Event) process.Process {
 		if p.Name() == string(ev.Source) && p.ConfigName() == ev.CfgName {
 			return p
 		}
-		for _, d := range p.DependentProcesses() {
-			if d.Name() == string(ev.Source) && d.ConfigName() == ev.CfgName {
-				return d
-			}
-		}
 	}
 	return nil
 }
@@ -414,7 +406,7 @@ func sendProcessStatusEvent(generation *event.ProfileGeneration, ch chan<- event
 	generation.Send(ch, event.ProcessStatusEvent(source, cfgName, clockType, iface, status))
 }
 
-// stopAllProcesses stops the graph concurrently and cleans up after all stops finish.
+// stopAllProcesses stops all processes concurrently and cleans up after all stops finish.
 func (pm *ProcessManager) stopAllProcesses() {
 	var stops sync.WaitGroup
 	pm.forEachProcess(func(p process.Process) {
@@ -428,7 +420,6 @@ func (pm *ProcessManager) stopAllProcesses() {
 
 	for _, p := range pm.process {
 		if p, ok := p.(*ptpProcess); ok {
-			p.depProcess = nil
 			p.hasCollectedMetrics = false
 
 			// Cleanup metrics

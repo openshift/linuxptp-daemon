@@ -154,11 +154,6 @@ func (g *GPSD) ClockType() event.ClockType {
 	return event.GM
 }
 
-// DependentProcesses returns processes that depend on GPSD.
-func (g *GPSD) DependentProcesses() []process.Process {
-	return []process.Process{}
-}
-
 // State returns the current process state of GPSD.
 func (g *GPSD) State() process.State {
 	g.execMutex.RLock()

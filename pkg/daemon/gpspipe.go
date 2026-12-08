@@ -116,11 +116,6 @@ func (gp *GpsPipe) ClockType() event.ClockType {
 	return event.GM
 }
 
-// DependentProcesses returns processes that depend on GpsPipe.
-func (gp *GpsPipe) DependentProcesses() []process.Process {
-	return []process.Process{}
-}
-
 // CmdStop ... stop gpspipe
 func (gp *GpsPipe) Stop() error {
 	defer func() {

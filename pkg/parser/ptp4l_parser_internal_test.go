@@ -39,6 +39,37 @@ func TestPTP4LPortNameForQualification(t *testing.T) {
 	require.Equal(t, 1, portEvent.PortID)
 }
 
+func TestPTP4LLocalClockSelection(t *testing.T) {
+	for _, tc := range []struct {
+		line string
+		want bool
+	}{
+		{"ptp4l[639902.616]: [ptp4l.1.config:5] selected local clock b4e9b8.fffe.5ec390 as best master", true},
+		{"ptp4l[639902.616]: [ptp4l.1.config] selected local clock b4e9b8.fffe.5ec390 as best master", true},
+		{"ptp4l[639873.405]: [ptp4l.1.config:5] selected best master clock 40a6b7.fffe.821f4d", false},
+		{"ptp4l[639902.616]: [ptp4l.1.config:5] selected local clock invalid as best master", false},
+		{"ptp4l[639902.616]: [ptp4l.1.config:5] selected local clock b4e9b8.fffe.5ec390", false},
+	} {
+		metrics, ev, err := NewPTP4LExtractor().Extract(tc.line)
+		require.NoError(t, err)
+		require.Nil(t, metrics)
+		if tc.want {
+			require.NotNil(t, ev)
+			require.True(t, ev.LocalClockSelected)
+			require.Equal(t, constants.PortRoleUnknown, ev.Role)
+		} else {
+			require.Nil(t, ev)
+		}
+	}
+}
+
+func TestPTP4LPassiveToUncalibratedRole(t *testing.T) {
+	_, ev, err := NewPTP4LExtractor().Extract("ptp4l[639873.405]: [ptp4l.1.config:5] port 2 (eno8403np1): PASSIVE to UNCALIBRATED on RS_SLAVE")
+	require.NoError(t, err)
+	require.NotNil(t, ev)
+	require.Equal(t, constants.PortRoleListening, ev.Role)
+}
+
 func TestPTP4LParser(t *testing.T) {
 	tests := []struct {
 		name           string
@@ -220,4 +251,13 @@ func TestPTP4LParser(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestExtractPortName(t *testing.T) {
+	t.Parallel()
+	assert.Equal(t, "ens8f2", ExtractPortName(
+		"ptp4l[412707.219]: [ptp4l.0.config:5] port 11 (ens8f2): LISTENING to MASTER on ANNOUNCE_RECEIPT_TIMEOUT_EXPIRES"))
+	assert.Equal(t, "", ExtractPortName(
+		"ptp4l[412707.219]: [ptp4l.0.config:5] master offset        10 s2 freq      -2 path delay      100"))
+	assert.Equal(t, "", ExtractPortName("not a ptp4l log line"))
 }
