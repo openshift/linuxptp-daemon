@@ -29,6 +29,7 @@ import (
 	ptpv2alpha1 "github.com/k8snetworkplumbingwg/ptp-operator/api/v2alpha1"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apiextensions "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
@@ -479,6 +480,274 @@ func Test_applyProfile_DualNICBCHAClockType(t *testing.T) {
 	}
 }
 
+// Test_applyProfile_DualNICBCHA_ActiveMemberRemoved reproduces OCPBUGS-149646:
+// the active HA member's PtpConfig is emptied at runtime while the HA CR still
+// lists it under haProfiles. The rendered profile set then references a member
+// that is no longer applied. NewProfileTopology must drop that member instead of
+// erroring, and the HA clock must still be assembled from the surviving member so
+// the survivor can be elected active (openshift_ptp_ha_profile_status==1).
+func Test_applyProfile_DualNICBCHA_ActiveMemberRemoved(t *testing.T) {
+	ct := NewCondiitonsTester(t, event.BC)
+	configDir := configPrefix
+
+	bc2Conf := "[global]\n[ens2f0]\nmasterOnly 0\n[ens2f1]\nmasterOnly 1\n"
+	bcOpts := "-m"
+	noPtp4l := ""
+	phc2sysOpts := "-a -r -m -l 7 -n 24 "
+	// The HA CR still references bc1,bc2 but bc1's PtpConfig has been emptied, so
+	// only bc2 is present in the applied profile set.
+	profiles := []ptpv1.PtpProfile{
+		{Name: stringPointer("bc2"), Ptp4lConf: &bc2Conf, Ptp4lOpts: &bcOpts, PtpSettings: map[string]string{"unitTest": configDir}},
+		{Name: stringPointer("ha"), Ptp4lOpts: &noPtp4l, Phc2sysOpts: &phc2sysOpts,
+			PtpSettings: map[string]string{"unitTest": configDir, PTP_HA_IDENTIFIER: "bc1,bc2"}},
+	}
+
+	dn := NewDaemonForTests(&ReadyTracker{}, ct.pm)
+	t.Cleanup(dn.cancel)
+	dn.ptpUpdate = &LinuxPTPConfUpdate{NodeProfiles: profiles}
+
+	// The missing member must be dropped, not abort topology construction.
+	topology, err := NewProfileTopology(profiles)
+	require.NoError(t, err, "a dangling HA member reference must not fail the apply")
+	assert.Equal(t, "ha", topology.haProfile)
+	assert.ElementsMatch(t, []string{"bc2"}, topology.haMembers, "removed member bc1 must be dropped, survivor bc2 retained")
+
+	require.NoError(t, dn.assembleHAClock(topology.haProfile, topology.haMembers, &topology))
+	dn.populateHAInterfaces(&topology)
+
+	// The HA clock must be composed from only the surviving member.
+	haCfg := fmt.Sprintf("phc2sys.%d.config", topology.profileRunID["ha"])
+	haClk := dn.processManager.clockMgr.GetClock(haCfg)
+	require.NotNil(t, haClk, "HA clock should still be registered with the surviving member")
+	assert.Equal(t, event.HA, haClk.ClockType())
+
+	survivorCfg := fmt.Sprintf("ptp4l.%d.config", topology.profileRunID["bc2"])
+	assert.Contains(t, haClk.ConfigNames(), survivorCfg, "HA clock should compose surviving member bc2")
+	assert.Same(t, haClk, dn.processManager.clockMgr.GetClock(survivorCfg), "surviving member events should route to the HA clock")
+
+	// No clock or process should exist for the removed member.
+	assert.NotContains(t, topology.profileRunID, "bc1", "removed member must not appear in the topology")
+	for _, proc := range dn.processManager.process {
+		if ptpProc, ok := proc.(*ptpProcess); ok && ptpProc.nodeProfile != nil {
+			assert.NotEqual(t, "bc1", *ptpProc.nodeProfile.Name, "no process should be created for the removed member")
+		}
+	}
+}
+
+// Test_applyProfile_DualNICBCHA_AllMembersRemoved covers the all-members-removed
+// edge of OCPBUGS-149646. When every HA member is deleted, applyNodePTPProfiles
+// must skip HA assembly non-fatally rather than abort. This asserts the
+// load-bearing guard condition (topology.haProfile != "" && len(haMembers) > 0)
+// evaluates false, and that without it assembleHAClock would return an error and
+// abort the apply - the exact failure the guard prevents.
+func Test_applyProfile_DualNICBCHA_AllMembersRemoved(t *testing.T) {
+	ct := NewCondiitonsTester(t, event.BC)
+	configDir := configPrefix
+
+	noPtp4l := ""
+	phc2sysOpts := "-a -r -m -l 7 -n 24 "
+	// Both members' PtpConfigs have been emptied; only the HA profile remains, and
+	// it still references them under haProfiles.
+	profiles := []ptpv1.PtpProfile{
+		{Name: stringPointer("ha"), Ptp4lOpts: &noPtp4l, Phc2sysOpts: &phc2sysOpts,
+			PtpSettings: map[string]string{"unitTest": configDir, PTP_HA_IDENTIFIER: "bc1,bc2"}},
+	}
+
+	dn := NewDaemonForTests(&ReadyTracker{}, ct.pm)
+	t.Cleanup(dn.cancel)
+	dn.ptpUpdate = &LinuxPTPConfUpdate{NodeProfiles: profiles}
+
+	topology, err := NewProfileTopology(profiles)
+	require.NoError(t, err, "all members missing must not fail topology construction")
+	require.Empty(t, topology.haMembers, "all members must be dropped")
+
+	// The guard at the assembleHAClock call site must skip HA assembly here.
+	assert.False(t, topology.haProfile != "" && len(topology.haMembers) > 0,
+		"guard must skip HA assembly when no members survive")
+
+	// Without that guard, assembleHAClock would be invoked with zero members and
+	// abort the apply - the failure mode OCPBUGS-149646 is about.
+	err = dn.assembleHAClock(topology.haProfile, topology.haMembers, &topology)
+	require.Error(t, err, "assembleHAClock with no members must error, so the guard is required")
+	assert.Contains(t, err.Error(), "no member clocks to compose")
+}
+
+// Test_applyProfile_DualNICBCHA_ReapplyTransitions drives the real production
+// apply path, applyNodePTPProfiles, across HA membership transitions to prove
+// OCPBUGS-149646 end-to-end. The helper-level tests above construct an
+// already-filtered topology and call assembleHAClock directly, or assert a copy
+// of the guard condition; they would still pass if applyNodePTPProfiles stopped
+// using the guard, failed during retirement/re-apply, or never produced the HA
+// metric. This test instead exercises the guard at its real call site
+// (daemon.go: "topology.haProfile != \"\" && len(topology.haMembers) > 0") and the
+// retirement/re-apply transition between successive applies, asserting apply
+// success, process/clock creation, and the openshift_ptp_ha_profile_status metric
+// (the symptom of the bug: the surviving member must be elected active).
+//
+// StartProcesses execs ptp4l/phc2sys asynchronously; those binaries are absent in
+// the unit-test environment, so the processes are created/registered but never
+// reach Running. This test therefore asserts process/clock creation, not run state.
+func Test_applyProfile_DualNICBCHA_ReapplyTransitions(t *testing.T) {
+	ct := NewCondiitonsTester(t, event.BC)
+	configDir := configPrefix
+
+	// The HA profile-status gauge is wired by NewLinuxPTP in production; wire it
+	// here so the composite clock built by the real apply path reports through it.
+	// clockmgr's node name is "test-node" (see NewCondiitonsTester).
+	const nodeName = "test-node"
+	PTPHAMetrics.Reset()
+	t.Cleanup(PTPHAMetrics.Reset)
+	ct.pm.clockMgr.SetHAMetric(PTPHAMetrics)
+
+	// Production metric retirement (deleteOsClockStateMetrics) keys its
+	// PTPHAMetrics deletes on the package-global NodeName, while the composite
+	// clock sets the gauge under clockmgr's node name ("test-node"). Align the
+	// global NodeName so the retirement delete targets the same series the test
+	// observes - otherwise the removed-member assertion below could not tell a
+	// successful production cleanup apart from a missing one.
+	origNodeName := NodeName
+	NodeName = nodeName
+	t.Cleanup(func() { NodeName = origNodeName })
+
+	dn := NewDaemonForTests(&ReadyTracker{}, ct.pm)
+	t.Cleanup(dn.cancel)
+	dn.ptpUpdate = &LinuxPTPConfUpdate{}
+	dn.hwconfigs = &[]ptpv1.HwConfig{}
+	dn.refreshNodePtpDevice = new(bool)
+	dn.interfaceResolver = network.NewInterfaceResolverWithInterfaces(nil)
+
+	bc1Conf := "[global]\n[ens1f0]\nmasterOnly 0\n[ens1f1]\nmasterOnly 1\n"
+	bc2Conf := "[global]\n[ens2f0]\nmasterOnly 0\n[ens2f1]\nmasterOnly 1\n"
+	ocConf := "[global]\n[ens3f0]\nmasterOnly 0\n"
+	bcOpts := "-m"
+	noPtp4l := ""
+	phc2sysOpts := "-a -r -m -l 7 -n 24 "
+	bc1 := ptpv1.PtpProfile{Name: stringPointer("bc1"), Ptp4lConf: &bc1Conf, Ptp4lOpts: &bcOpts, PtpSettings: map[string]string{"unitTest": configDir}}
+	bc2 := ptpv1.PtpProfile{Name: stringPointer("bc2"), Ptp4lConf: &bc2Conf, Ptp4lOpts: &bcOpts, PtpSettings: map[string]string{"unitTest": configDir}}
+	oc1 := ptpv1.PtpProfile{Name: stringPointer("oc1"), Ptp4lConf: &ocConf, Ptp4lOpts: &bcOpts, PtpSettings: map[string]string{"unitTest": configDir}}
+	ha := ptpv1.PtpProfile{Name: stringPointer("ha"), Ptp4lOpts: &noPtp4l, Phc2sysOpts: &phc2sysOpts,
+		PtpSettings: map[string]string{"unitTest": configDir, PTP_HA_IDENTIFIER: "bc1,bc2"}}
+
+	// apply runs the real production apply path (which re-snapshots and re-applies
+	// the profile set, retiring the previous generation first). profilesSnapshot
+	// deep-copies, so the source profiles are safe to reuse across applies.
+	apply := func(profiles ...ptpv1.PtpProfile) {
+		t.Helper()
+		dn.ptpUpdate.NodeProfiles = profiles
+		require.NoError(t, dn.applyNodePTPProfiles(), "apply must succeed, not abort")
+	}
+
+	// cfgName returns the config name of the process created for profileName, or ""
+	// if no such process was created by the last apply.
+	cfgName := func(procName, profileName string) string {
+		for _, p := range ct.pm.process {
+			if p.Name() == procName && p.Profile() != nil && p.Profile().Name != nil && *p.Profile().Name == profileName {
+				return p.ConfigName()
+			}
+		}
+		return ""
+	}
+
+	// electActive reproduces phc2sys selecting a member as the active system-clock
+	// source: a member ptp4l offset first teaches the HA clock the member's
+	// interface, then a phc2sys source selection marks it active, driving
+	// openshift_ptp_ha_profile_status. Events are stamped with the current
+	// generation so clockmgr accepts them.
+	electActive := func(memberProfile, iface string) {
+		t.Helper()
+		memberCfg := cfgName(event.Ptp4lProcessName, memberProfile)
+		require.NotEmpty(t, memberCfg, "member %s must have a ptp4l process to elect", memberProfile)
+		haCfg := cfgName(event.Phc2SysProcessName, "ha")
+		require.NotEmpty(t, haCfg, "HA phc2sys process must exist to select a source")
+		gen := dn.profileGeneration
+		// Deliberately do not reset PTPHAMetrics here: the gauge must carry state
+		// across applies so the removed-member assertion can observe whether
+		// production retirement cleared the previous active member's series.
+		ct.pm.clockMgr.ProcessEvent(gen.Stamp(event.Event{
+			Source: event.PTP4l, CfgName: memberCfg, IFace: iface, ClockType: event.BC,
+			Data: &event.OffsetData{Offset: 10},
+		}))
+		ct.pm.clockMgr.ProcessEvent(gen.Stamp(event.Event{
+			Source: event.PHC2SYS, CfgName: haCfg,
+			Data: &event.SelectedSourceData{IFace: iface},
+		}))
+	}
+
+	haStatus := func(profile string) float64 {
+		return testutil.ToFloat64(PTPHAMetrics.WithLabelValues(event.Phc2SysProcessName, nodeName, profile))
+	}
+
+	// haSeries collects the openshift_ptp_ha_profile_status series currently held
+	// by the gauge, keyed by profile. Unlike haStatus it never creates a missing
+	// series (WithLabelValues would re-materialize a deleted series at zero), so a
+	// profile absent from the returned map means production retirement deleted it.
+	haSeries := func() map[string]float64 {
+		t.Helper()
+		ch := make(chan prometheus.Metric, 16)
+		PTPHAMetrics.Collect(ch)
+		close(ch)
+		out := map[string]float64{}
+		for m := range ch {
+			var metric dto.Metric
+			require.NoError(t, m.Write(&metric))
+			for _, lp := range metric.GetLabel() {
+				if lp.GetName() == "profile" {
+					out[lp.GetValue()] = metric.GetGauge().GetValue()
+				}
+			}
+		}
+		return out
+	}
+
+	// Phase 1: two healthy members. The HA clock is composed from both, each member
+	// has a ptp4l process, and phc2sys can elect bc1 the active member.
+	apply(bc1, bc2, ha)
+	haClk := ct.pm.clockMgr.GetClock(cfgName(event.Phc2SysProcessName, "ha"))
+	require.NotNil(t, haClk, "HA clock must be assembled from two members")
+	assert.Equal(t, event.HA, haClk.ClockType())
+	bc1Cfg := cfgName(event.Ptp4lProcessName, "bc1")
+	bc2Cfg := cfgName(event.Ptp4lProcessName, "bc2")
+	require.NotEmpty(t, bc1Cfg, "bc1 ptp4l process must be created")
+	require.NotEmpty(t, bc2Cfg, "bc2 ptp4l process must be created")
+	assert.Contains(t, haClk.ConfigNames(), bc1Cfg, "HA clock must compose member bc1")
+	assert.Contains(t, haClk.ConfigNames(), bc2Cfg, "HA clock must compose member bc2")
+	electActive("bc1", "ens1f0")
+	assert.Equal(t, float64(1), haStatus("bc1"), "bc1 must be the active HA member")
+	assert.Equal(t, float64(0), haStatus("bc2"), "bc2 must be inactive while bc1 is active")
+
+	// Phase 2 (2->1, the OCPBUGS-149646 scenario): the active member bc1's PtpConfig
+	// is emptied at runtime while the HA CR still lists it. The re-apply must drop
+	// bc1, re-compose the HA clock from bc2, and let phc2sys elect bc2 active -
+	// instead of aborting the apply and leaving the HA profile status never active.
+	apply(bc2, ha)
+	haClk = ct.pm.clockMgr.GetClock(cfgName(event.Phc2SysProcessName, "ha"))
+	require.NotNil(t, haClk, "HA clock must survive with the remaining member")
+	assert.Empty(t, cfgName(event.Ptp4lProcessName, "bc1"), "removed member bc1 must have no process")
+	survivorCfg := cfgName(event.Ptp4lProcessName, "bc2")
+	require.NotEmpty(t, survivorCfg, "survivor bc2 must still have a ptp4l process")
+	assert.Contains(t, haClk.ConfigNames(), survivorCfg, "HA clock must now compose only the survivor bc2")
+	electActive("bc2", "ens2f0")
+	series := haSeries()
+	assert.Equal(t, float64(1), series["bc2"], "survivor bc2 must be elected active after bc1 is removed (OCPBUGS-149646)")
+	_, bc1Present := series["bc1"]
+	assert.False(t, bc1Present, "removed member bc1's HA status series must be cleared by production retirement, not left stale (OCPBUGS-149646)")
+
+	// Phase 3 (2->0): re-establish both members, then remove both in a single
+	// transition while an unrelated standalone profile stays configured. The guard
+	// must skip HA assembly non-fatally: the apply still succeeds, no HA phc2sys is
+	// created, and the standalone profile remains configured and running.
+	apply(bc1, bc2, ha)
+	require.NotNil(t, ct.pm.clockMgr.GetClock(cfgName(event.Phc2SysProcessName, "ha")), "two members must re-establish the HA clock")
+
+	apply(oc1, ha)
+	assert.Empty(t, cfgName(event.Phc2SysProcessName, "ha"), "HA phc2sys must not start when all members are gone")
+	assert.Empty(t, cfgName(event.Ptp4lProcessName, "bc1"), "no process for removed member bc1")
+	assert.Empty(t, cfgName(event.Ptp4lProcessName, "bc2"), "no process for removed member bc2")
+	ocCfg := cfgName(event.Ptp4lProcessName, "oc1")
+	require.NotEmpty(t, ocCfg, "unrelated standalone profile must remain configured")
+	assert.NotNil(t, ct.pm.clockMgr.GetClock(ocCfg), "standalone clock must be registered despite the HA profile losing all members")
+}
+
 func Test_applyProfile_TGM(t *testing.T) {
 	defer clean(t)
 	mkPath(t)
@@ -880,15 +1149,39 @@ func TestNewProfileTopology(t *testing.T) {
 		assert.Same(t, &profiles[0], topology.findProfile("bc1"), "lookup must see changes to the original profile entry")
 		assert.Nil(t, topology.findProfile("missing"))
 	})
-	t.Run("HA profile referencing a missing member fails", func(t *testing.T) {
+	t.Run("HA profile referencing a missing member drops it", func(t *testing.T) {
+		// A member profile removed at runtime (its PtpConfig emptied) while the
+		// HA CR still lists it must be dropped, not abort the apply
+		// (OCPBUGS-149646). The surviving member is retained so the HA clock can
+		// still be composed and the survivor elected active.
 		profiles := []ptpv1.PtpProfile{
 			{Name: stringPointer("bc1")},
 			{Name: stringPointer("ha"), Phc2sysOpts: &phc2sysOpts,
 				PtpSettings: map[string]string{PTP_HA_IDENTIFIER: "bc1,bc2"}},
 		}
 
-		_, err := NewProfileTopology(profiles)
-		require.Error(t, err)
+		topology, err := NewProfileTopology(profiles)
+		require.NoError(t, err)
+
+		assert.Equal(t, "ha", topology.haProfile)
+		assert.ElementsMatch(t, []string{"bc1"}, topology.haMembers, "missing member bc2 must be dropped, survivor bc1 retained")
+		assert.True(t, topology.isHAMember("bc1"))
+		assert.False(t, topology.isHAMember("bc2"), "dropped member must not be reported as an HA member")
+	})
+	t.Run("HA profile with all members missing does not fail", func(t *testing.T) {
+		// When every member is removed the apply must still complete (no HA
+		// clock assembled, phc2sys for the HA profile does not start) rather than
+		// aborting and tearing everything down (OCPBUGS-149646).
+		profiles := []ptpv1.PtpProfile{
+			{Name: stringPointer("ha"), Phc2sysOpts: &phc2sysOpts,
+				PtpSettings: map[string]string{PTP_HA_IDENTIFIER: "bc1,bc2"}},
+		}
+
+		topology, err := NewProfileTopology(profiles)
+		require.NoError(t, err)
+
+		assert.Equal(t, "ha", topology.haProfile)
+		assert.Empty(t, topology.haMembers, "all members missing must leave no HA members, disabling HA assembly")
 	})
 	t.Run("Multiple HA profiles fails", func(t *testing.T) {
 		profiles := []ptpv1.PtpProfile{
