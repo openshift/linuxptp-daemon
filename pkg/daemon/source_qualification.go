@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -30,6 +31,7 @@ type sourceQualificationRuntime struct {
 	closed     bool
 	generation uint64
 	ctx        context.Context
+	done       chan struct{} // Releases blocked source decisions on process exit.
 }
 
 const (
@@ -110,12 +112,19 @@ func (p *ptpProcess) forwardSourceData(metrics *parser.Metrics, portEvent *parse
 	if qlf == nil || p.name != event.Ptp4lProcessName {
 		return
 	}
-	if portEvent != nil && portEvent.Role != parserconstants.PortRoleUnknown {
+	if portEvent != nil && portEvent.LocalClockSelected {
+		p.observeSource("", &event.PTPSourceObservation{SourceLost: true})
+		return
+	}
+	if portEvent != nil && portEvent.Role == parserconstants.PortRoleSlave {
 		port := portEvent.Iface
 		if port == "" && portEvent.PortID > 0 && portEvent.PortID <= len(p.ifaces) {
 			port = p.ifaces[portEvent.PortID-1].Name
 		}
-		p.observeSource(port, &event.PTPSourceObservation{PortRole: utils.ToPtr(portEvent.Role)})
+		if slices.Contains(p.tBCAttributes.trIfaceNames, port) {
+			p.tBCAttributes.activePort = port
+			p.observeSource(port, &event.PTPSourceObservation{PortRole: utils.ToPtr(portEvent.Role)})
+		}
 	}
 	// Summary/port-status lines are not fresh servo measurements.
 	if metrics == nil || metrics.ServoState == "" {
@@ -135,6 +144,21 @@ func (p *ptpProcess) observeSource(port string, observation *event.PTPSourceObse
 	observation.Generation = qlf.generation
 	observation.ClockID = qlf.clockID
 	ev := event.Event{Source: event.PTP4l, CfgName: p.configName, IFace: port, ClockType: p.clockType, Time: time.Now().UnixMilli(), Data: observation}
+	// BMCA loss and selected-port changes are one-shot and must remain ordered.
+	if observation.SourceLost || (observation.PortRole != nil && *observation.PortRole == parserconstants.PortRoleSlave) {
+		done := qlf.done
+		var canceled <-chan struct{}
+		if qlf.ctx != nil {
+			canceled = qlf.ctx.Done()
+		}
+		qlf.mu.Unlock()
+		select {
+		case p.eventCh <- p.profileGeneration.Stamp(ev):
+		case <-canceled:
+		case <-done:
+		}
+		return
+	}
 	select {
 	case p.eventCh <- p.profileGeneration.Stamp(ev):
 		qlf.mu.Unlock()
@@ -149,6 +173,10 @@ func (p *ptpProcess) finishSourceRun() {
 	qlf := p.sourceQualification
 	qlf.mu.Lock()
 	qlf.closed = true
+	if qlf.done != nil {
+		close(qlf.done)
+		qlf.done = nil
+	}
 	generation := qlf.generation
 	qlf.mu.Unlock()
 	p.dn.processManager.clockMgr.EndSourceRun(p.configName, generation, p.profileGeneration)
@@ -159,6 +187,7 @@ func (qlf *sourceQualificationRuntime) start(ctx context.Context, generation uin
 	qlf.generation = generation
 	qlf.ctx = ctx
 	qlf.closed = false
+	qlf.done = make(chan struct{})
 	qlf.mu.Unlock()
 }
 

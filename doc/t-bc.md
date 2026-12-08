@@ -9,7 +9,9 @@ The diagram of the normal T-BC operation is shown below:
 
 <img src="normal.png" alt="Normal Operation" width="500">
 
-The `ts2phc` will monitor the `ptp4l` instance bound to the TR port. If the TR port stops operating as the time receiver (for example, if the upstream T-GM deteriorates in quality or the link disconnects), the system will enter holdover and dynamically reconfigure as shown below:
+When A-BMCA selects the local clock as best master, a locked T-BC enters holdover, subject to the configured holdover rules. A hitless switch to another upstream port does not trigger holdover or reset qualification. A locked T-BC enters holdover on source disqualification if the source's absolute offset is within `LocalMaxHoldoverOffSet` and `LocalHoldoverTimeout` is nonzero. It enters FREERUN when the offset is above the limit or `LocalHoldoverTimeout` is zero. The system dynamically reconfigures as shown below.
+
+The TR ptp4l instance must emit the level-5 `selected local clock ... as best master` message to the daemon for BMCA-driven holdover detection.
 
 <img src="holdover.png" alt="Holdover" width="500">
 
@@ -191,7 +193,7 @@ spec:
       # Default Data Set
       #
       twoStepFlag 1
-      slaveOnly 0
+      slaveOnly 1
       priority1 128
       priority2 128
       domainNumber 25
@@ -277,7 +279,7 @@ spec:
       delay_filter_length 10
       egressLatency 0
       ingressLatency 0
-      boundary_clock_jbod 1
+      boundary_clock_jbod 0
       #
       # Clock description
       #
@@ -409,7 +411,15 @@ To render this configuration for T-TSC operation, remove the `00-tbc-tt` profile
 
 ## Testing
 
-Entering and exiting the holdover can be tested by disabling the TR port on DUT, or disabling the ptp protocol on the T-GM / T-BC connected to it. The DPLL offsets can be monitored by netlink tooling, for example:
+With holdover enabled (`LocalHoldoverTimeout` nonzero):
+
+1. Verify that the daemon is LOCKED (`T-BC-STATUS s2`).
+2. Disable all available upstream sources and verify that the daemon enters HOLDOVER (`T-BC-STATUS s1`).
+3. Restore a source and wait for the daemon to return to LOCKED (`T-BC-STATUS s2`).
+
+The local-clock selection message alone does not confirm HOLDOVER, and restoring a source alone does not confirm LOCKED.
+
+The DPLL offsets can be monitored by netlink tooling, for example:
 
 ```bash
 sudo podman run --privileged --network=host --rm quay.io/vgrinber/tools:dpll dpll-cli monitor |jq -r '"\(.boardLabel)\t\(.pinParentDevice[1].phaseOffsetPs)"'

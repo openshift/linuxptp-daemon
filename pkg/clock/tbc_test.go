@@ -1,6 +1,7 @@
 package clock
 
 import (
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -150,7 +151,7 @@ func TestNewTBCProfileMode(t *testing.T) {
 			bc.SetConfiguredLeadingInterface(testLeadingNIC)
 			bc.syncState.State = event.PTP_LOCKED
 			bc.data = []*event.Data{{ProcessName: event.DPLL}}
-			bc.updateState()
+			bc.updateState(nil)
 			assert.Equal(t, tc.wantClass, bc.ClockClass())
 		})
 	}
@@ -910,6 +911,14 @@ func TestFreeRunCondition(t *testing.T) {
 			expected:     true,
 		},
 		{
+			name:         "PTP average alone does not trigger free run",
+			data:         []*event.Data{{ProcessName: event.PTP4l, Details: []*event.DataDetails{{IFace: testIFace1, Offset: 15}}}},
+			LeadingIFace: testIFace1,
+			threshold:    10,
+			fillWindow:   true,
+			expected:     false,
+		},
+		{
 			name: "TS2PHC freerun on leading interface does not trigger free run",
 			data: []*event.Data{
 				{ProcessName: event.DPLL, Details: []*event.DataDetails{{IFace: testIFace1, State: event.PTP_HOLDOVER}}},
@@ -949,7 +958,7 @@ func TestFreeRunCondition(t *testing.T) {
 			bc.data = tt.data
 			bc.syncState.LeadingIFace = tt.LeadingIFace
 
-			result := bc.freeRunCondition()
+			result := bc.freeRunCondition(nil)
 			assert.Equal(t, tt.expected, result)
 		})
 	}
@@ -1211,6 +1220,165 @@ func TestUpdateBCState(t *testing.T) {
 		assert.Equal(t, event.PTP_HOLDOVER, result.State, "should stay in HOLDOVER")
 		assert.Equal(t, fbprotocol.ClockClass(165), result.ClockClass, "clockClass should change to 165 (out-of-spec)")
 	})
+}
+
+func TestTBCSourceDisqualificationOffset(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		servo  string
+		offset float64
+		want   event.PTPState
+	}{
+		{"within holdover limit", "s2", 500, event.PTP_HOLDOVER},
+		{"at holdover limit", "s2", 1500, event.PTP_HOLDOVER},
+		{"above holdover limit", "s2", 1501, event.PTP_FREERUN},
+		{"negative above holdover limit", "s2", -1501, event.PTP_FREERUN},
+		{"servo loss at zero", "s1", 0, event.PTP_HOLDOVER},
+		{"servo loss within limit", "s1", 5, event.PTP_HOLDOVER},
+		{"servo loss above limit", "s1", 1501, event.PTP_FREERUN},
+		{"invalid offset", "s2", math.NaN(), event.PTP_FREERUN},
+		{"infinite offset", "s2", math.Inf(1), event.PTP_FREERUN},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bc, _ := newLockedTBCClock(t)
+			result := observeTBCSource(bc, event.PTPSourceObservation{ServoState: tc.servo, Offset: tc.offset})
+			require.False(t, bc.ptpSource.state.Qualified())
+			require.Equal(t, tc.want, result.State)
+		})
+	}
+}
+
+func TestTBCDisqualificationStateFlow(t *testing.T) {
+	t.Run("freerun persists until source requalifies", func(t *testing.T) {
+		bc, _ := newLockedTBCClock(t)
+		require.Equal(t, event.PTP_FREERUN, observeTBCSource(bc, event.PTPSourceObservation{ServoState: "s2", Offset: 1501}).State)
+		require.False(t, bc.ptpSource.state.Qualified())
+		require.False(t, bc.freeRunCondition(nil), "the triggering offset must not persist into later evaluations")
+		require.Equal(t, event.PTP_FREERUN, bc.AddEvent(makeTBCEvent(event.DPLL, event.PTP_LOCKED, 5, false)).State)
+		require.Equal(t, event.PTP_LOCKED, observeTBCSource(bc, event.PTPSourceObservation{ServoState: "s2", Offset: 5}).State)
+	})
+
+	t.Run("BMCA source loss is not an offset observation", func(t *testing.T) {
+		bc, _ := newLockedTBCClock(t)
+		state := observeTBCSource(bc, event.PTPSourceObservation{SourceLost: true, ServoState: "s2", Offset: 1501})
+		require.Equal(t, event.PTP_HOLDOVER, state.State)
+	})
+}
+
+func TestTBCPTPAverageContributesToWorstOffset(t *testing.T) {
+	bc, _ := newLockedTBCClock(t)
+	bc.syncState.State = event.PTP_FREERUN
+	require.NoError(t, bc.ptpSource.state.Configure(utils.QualificationConfig{
+		UseS3: true, QualifiedThreshold: 100, DisqualifiedThreshold: 100, QualifiedSamples: 1, DisqualifiedSamples: 1,
+	}))
+	require.Equal(t, event.PTP_LOCKED, observeTBCSource(bc, event.PTPSourceObservation{ServoState: "s3", Offset: 5}).State)
+	observeTBCSource(bc, event.PTPSourceObservation{ServoState: "s3", Offset: 2000})
+	require.True(t, bc.ptpSource.state.Qualified())
+
+	for i := 0; i < event.WindowSize; i++ {
+		state := bc.AddEvent(makeTBCEvent(event.PTP4l, event.PTP_LOCKED, 2000, false))
+		require.Equal(t, event.PTP_LOCKED, state.State, "a PTP average alone must not force FREERUN")
+	}
+	sample, ok := bc.ClockOffsetMetric()
+	require.True(t, ok)
+	require.Equal(t, int64(2000), sample.Offset)
+
+	bc.syncState.State = event.PTP_FREERUN
+	require.False(t, bc.freeRunCondition(nil))
+	state := bc.AddEvent(makeTBCEvent(event.DPLL, event.PTP_LOCKED, 5, false))
+	require.Equal(t, event.PTP_FREERUN, state.State, "the worst PTP offset must still prevent LOCKED")
+}
+
+func TestTBCSourceLossIgnoresPTPAverage(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		observation event.PTPSourceObservation
+		want        event.PTPState
+	}{
+		{"local clock selected", event.PTPSourceObservation{SourceLost: true}, event.PTP_HOLDOVER},
+		{"disqualification within limit", event.PTPSourceObservation{ServoState: "s2", Offset: 500}, event.PTP_HOLDOVER},
+		{"disqualification above limit", event.PTPSourceObservation{ServoState: "s2", Offset: 1501}, event.PTP_FREERUN},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bc, _ := newLockedTBCClock(t)
+			ptp := bc.GetData(event.PTP4l)
+			for i := 0; i < event.WindowSize; i++ {
+				ptp.Window.Insert(2000)
+			}
+			require.Equal(t, tc.want, observeTBCSource(bc, tc.observation).State)
+		})
+	}
+}
+
+func TestTBCSourceDisqualificationUsesLeadingHoldoverLimit(t *testing.T) {
+	for _, tc := range []struct {
+		followerLimit uint64
+		offset        float64
+		want          event.PTPState
+	}{
+		{50, 500, event.PTP_HOLDOVER},
+		{5000, 1600, event.PTP_FREERUN},
+	} {
+		bc, _ := newLockedTBCClock(t)
+		bc.updateLeadingClockData(event.Event{Source: event.DPLL, IFace: "follower", Data: &event.DPLLData{ToFreeRunThreshold: tc.followerLimit}})
+		require.Equal(t, 1500, bc.leadingClockData.toFreeRunThreshold)
+		require.Equal(t, tc.want, observeTBCSource(bc, event.PTPSourceObservation{ServoState: "s2", Offset: tc.offset}).State)
+	}
+
+	bc, _ := newLockedTBCClock(t)
+	bc.leadingClockData.leadingInterface = ""
+	bc.SetConfiguredLeadingInterface(testTBCIface)
+	bc.updateLeadingClockData(event.Event{Source: event.DPLL, IFace: testTBCIface, Data: &event.DPLLData{ToFreeRunThreshold: 900}})
+	require.Equal(t, 900, bc.leadingClockData.toFreeRunThreshold, "a PPS-fed leading DPLL still supplies the limit")
+}
+
+func TestTBCHitlessSwitchPreservesQualificationFilters(t *testing.T) {
+	bc, _ := newLockedTBCClock(t)
+	_, err := bc.ConfigureSourceQualification([]string{testTBCIface, "backup"}, utils.QualificationConfig{
+		QualifiedThreshold: 100, DisqualifiedThreshold: 200, QualifiedSamples: 1, DisqualifiedSamples: 2,
+	}, nil)
+	require.NoError(t, err)
+	qualifyTBCSource(bc)
+	data := bc.GetData(event.PTP4l)
+	window := data.Window
+	require.True(t, bc.ptpSource.state.Qualified())
+
+	// The first bad sample must remain in the disqualification filter across the switch.
+	observeTBCSource(bc, event.PTPSourceObservation{ServoState: "s2", Offset: 201})
+	observeTBCSource(bc, event.PTPSourceObservation{PortRole: utils.ToPtr(parserconstants.PortRoleFaulty)})
+	require.True(t, bc.ptpSource.state.Qualified())
+	observation := &event.PTPSourceObservation{Generation: bc.ptpSource.generation, PortRole: utils.ToPtr(parserconstants.PortRoleSlave)}
+	bc.ObserveSource(event.Event{Source: event.PTP4l, CfgName: bc.cfgName, IFace: "backup"}, observation)
+	require.True(t, bc.ptpSource.state.Qualified())
+	require.Same(t, window, data.Window, "the PTP offset window must not be reset")
+	result, ok := bc.SourceQualification(bc.cfgName)
+	require.True(t, ok)
+	require.Equal(t, PTPPortSource{Port: "backup"}, result.Source)
+
+	observation = &event.PTPSourceObservation{Generation: bc.ptpSource.generation, ServoState: "s2", Offset: 201}
+	bc.ObserveSource(event.Event{Source: event.PTP4l, CfgName: bc.cfgName, IFace: "backup"}, observation)
+	require.False(t, bc.ptpSource.state.Qualified(), "the prior bad sample must still count")
+	require.Equal(t, event.PTP_HOLDOVER, bc.GetState())
+}
+
+func TestTBCHitlessSwitchPreservesAcquisitionSamples(t *testing.T) {
+	bc, _ := newLockedTBCClock(t)
+	_, err := bc.ConfigureSourceQualification([]string{testTBCIface, "backup"}, utils.QualificationConfig{
+		QualifiedThreshold: 100, DisqualifiedThreshold: 200, QualifiedSamples: 2, DisqualifiedSamples: 1,
+	}, nil)
+	require.NoError(t, err)
+	bc.syncState.State = event.PTP_FREERUN
+	observeTBCSource(bc, event.PTPSourceObservation{PortRole: utils.ToPtr(parserconstants.PortRoleSlave)})
+	observeTBCSource(bc, event.PTPSourceObservation{ServoState: "s1", Offset: 5})
+	require.Equal(t, event.PTP_FREERUN, bc.GetState())
+	observeTBCSource(bc, event.PTPSourceObservation{ServoState: "s2", Offset: 5})
+	require.False(t, bc.ptpSource.state.Qualified())
+	require.Equal(t, event.PTP_FREERUN, bc.GetState())
+	observation := &event.PTPSourceObservation{Generation: bc.ptpSource.generation, PortRole: utils.ToPtr(parserconstants.PortRoleSlave)}
+	bc.ObserveSource(event.Event{Source: event.PTP4l, CfgName: bc.cfgName, IFace: "backup"}, observation)
+	observation = &event.PTPSourceObservation{Generation: bc.ptpSource.generation, ServoState: "s2", Offset: 5}
+	bc.ObserveSource(event.Event{Source: event.PTP4l, CfgName: bc.cfgName, IFace: "backup"}, observation)
+	require.True(t, bc.ptpSource.state.Qualified(), "the first s2 sample must still count")
 }
 
 func TestUpdateBCStateHoldoverDisabled(t *testing.T) {

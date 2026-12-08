@@ -9,9 +9,10 @@ The diagram of the normal T-BC operation is shown below:
 
 <img src="tbc-gnrd-normal.png" alt="Normal Operation" width="500">
 
-The `ts2phc` will monitor the `ptp4l` instance bound to the TR port. If the TR port stops operating as the time receiver (for example, if the upstream T-GM deteriorates in quality or the link disconnects), the system will enter holdover and dynamically reconfigure as shown below:
+When A-BMCA selects the local clock as best master, a locked T-BC enters holdover, subject to the configured holdover rules. A hitless switch to another upstream port does not trigger holdover or reset qualification. A disqualified source enters holdover if its absolute offset is within `localMaxHoldoverOffset`; above that limit it enters FREERUN. The system dynamically reconfigures as shown below.
 
-<img src="tbc-gnrd-hold.png" alt="Holdover" width="500">
+The TR ptp4l instance must emit the level-5 `selected local clock ... as best master` message to the daemon for BMCA-driven holdover detection.
+
 
 ## Configure
 

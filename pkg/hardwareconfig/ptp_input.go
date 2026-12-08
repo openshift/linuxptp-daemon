@@ -37,6 +37,7 @@ func NewPTPStateDetector(hcm *HardwareConfigManager) *PTPStateDetector {
 
 // DetectStateChange processes a PTP4L log line and returns port-aware state change information.
 // Returns the port name and condition type ("locked", "lost") for the port that changed state.
+// A port-level "lost" result does not mean that BMCA lost the upstream source.
 // Returns ("", "") when the log line contains no relevant state change or the port is not monitored.
 // TODO: replace by pmc state monitor
 func (psd *PTPStateDetector) DetectStateChange(logLine string) (portName string, conditionType string) {

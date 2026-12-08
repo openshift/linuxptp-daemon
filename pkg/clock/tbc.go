@@ -176,7 +176,7 @@ func (c *TBC) AddEvent(ev event.Event) SyncState {
 		ds, ok := ev.Data.(*event.ParentDSData)
 		if ok {
 			c.updateUpstreamParentDataSet(ds.ParentDataSet)
-			c.evaluateState()
+			c.evaluateState(nil)
 		} else if currentDS, isCurrentDS := ev.Data.(*event.ParentTimeCurrentDS); isCurrentDS {
 			c.handleDownstreamAnnounceIWF(currentDS)
 		}
@@ -186,16 +186,17 @@ func (c *TBC) AddEvent(ev event.Event) SyncState {
 		d.AddEvent(ev)
 		d.UpdateState()
 		c.updateLeadingClockData(ev)
-		c.evaluateState()
+		c.evaluateState(nil)
 		return c.syncState
 	}
 }
 
-func (c *TBC) evaluateState() {
+// evaluateState uses the disqualifying offset only for the event that supplied it.
+func (c *TBC) evaluateState(disqualifyingOffset *float64) {
 	prevState := c.syncState.State
 	prevClockClass := c.syncState.ClockClass
 
-	needsDownstreamUpdate := c.updateState()
+	needsDownstreamUpdate := c.updateState(disqualifyingOffset)
 
 	profile := strings.Replace(c.cfgName, "ts2phc", "ptp4l", 1)
 	if c.syncState.State != prevState {
@@ -230,7 +231,7 @@ func (c *TBC) status() string {
 // updateState updates the BC/TSC state machine using TBC's owned
 // syncState and data. Returns whether a TTSC clock class announcement is
 // needed and whether downstream data needs updating.
-func (c *TBC) updateState() bool {
+func (c *TBC) updateState(disqualifyingOffset *float64) bool {
 	dpllState := event.PTP_NOTSET
 	ts2phcState := event.PTP_FREERUN
 	updateDownstreamData := false
@@ -266,14 +267,14 @@ func (c *TBC) updateState() bool {
 	glog.V(14).Info("current BC state: ", c.syncState.State)
 	switch c.syncState.State {
 	case event.PTP_NOTSET, event.PTP_FREERUN:
-		if !c.freeRunCondition() && !c.isSourceLostBC() && c.inSyncCondition() {
+		if !c.freeRunCondition(disqualifyingOffset) && !c.isSourceLostBC() && c.inSyncCondition() {
 			c.syncState.State = event.PTP_LOCKED
 			glog.Info("BC FSM: FREERUN to LOCKED")
 			c.leadingClockData.lastInSpec = true
 			updateDownstreamData = true
 		}
 	case event.PTP_LOCKED:
-		if c.freeRunCondition() || c.hasNonLeadingDPLLFault() {
+		if c.freeRunCondition(disqualifyingOffset) || c.hasNonLeadingDPLLFault() {
 			c.syncState.State = event.PTP_FREERUN
 			c.syncState.ClockClass = protocol.ClockClassFreerun
 			glog.Info("BC FSM: LOCKED to FREERUN")
@@ -313,7 +314,7 @@ func (c *TBC) updateState() bool {
 	case event.PTP_HOLDOVER:
 		nonLeadingFault := c.hasNonLeadingDPLLFault()
 		switch {
-		case nonLeadingFault || c.freeRunCondition():
+		case nonLeadingFault || c.freeRunCondition(disqualifyingOffset):
 			c.syncState.State = event.PTP_FREERUN
 			c.syncState.ClockClass = protocol.ClockClassFreerun
 			glog.Info("BC FSM: HOLDOVER to FREERUN")
@@ -699,9 +700,13 @@ func (c *TBC) getCalculatedHoldoverOffset() int64 {
 	return FaultyPhaseOffset // No DPLL entries yet return faulty
 }
 
-func (c *TBC) freeRunCondition() bool {
+func (c *TBC) freeRunCondition(disqualifyingOffset *float64) bool {
 	if c.leadingClockData.toFreeRunThreshold == 0 {
 		glog.Info("Leading clock free-run condition is pending initialization")
+		return true
+	}
+	if disqualifyingOffset != nil && (math.IsNaN(*disqualifyingOffset) ||
+		math.Abs(*disqualifyingOffset) > float64(c.leadingClockData.toFreeRunThreshold)) {
 		return true
 	}
 	for _, d := range c.data {
@@ -714,15 +719,6 @@ func (c *TBC) freeRunCondition() bool {
 						return true
 					}
 				}
-			}
-		case event.PTP4l:
-			if d.Window == nil || d.Window.IsEmpty() {
-				continue
-			}
-			ptp4lAvgOffset := int64(d.Window.Mean())
-			if math.Abs(float64(ptp4lAvgOffset)) > float64(c.leadingClockData.toFreeRunThreshold) {
-				glog.Infof("free-run condition on PTP4l, avg offset %d", ptp4lAvgOffset)
-				return true
 			}
 		case event.Ts2PhcProcessName:
 			leadingPHC := alias.GetPhcGroup(c.syncState.LeadingIFace)
@@ -835,15 +831,15 @@ func (c *TBC) updateLeadingClockData(ev event.Event) {
 		// The leading DPLL may be fed by PPS, so match by interface rather than LeadingSource.
 		if ev.IFace == c.getLeadingInterfaceBC() {
 			c.leadingClockData.holdoverDisabled = data.HoldoverDisabled
+			if data.ToFreeRunThreshold != 0 {
+				c.leadingClockData.toFreeRunThreshold = int(data.ToFreeRunThreshold)
+			}
 		}
 		if data.InSyncConditionThreshold != 0 {
 			c.leadingClockData.inSyncConditionThreshold = int(data.InSyncConditionThreshold)
 		}
 		if data.InSyncConditionTimes != 0 {
 			c.leadingClockData.inSyncConditionTimes = int(data.InSyncConditionTimes)
-		}
-		if data.ToFreeRunThreshold != 0 {
-			c.leadingClockData.toFreeRunThreshold = int(data.ToFreeRunThreshold)
 		}
 		if data.MaxInSpecOffset != 0 {
 			c.leadingClockData.MaxInSpecOffset = data.MaxInSpecOffset

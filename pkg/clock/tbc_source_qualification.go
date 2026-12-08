@@ -33,7 +33,7 @@ type ptpSourceQualification struct {
 	state                   *utils.QualificationState
 	configuredUpstreamPorts []string
 	lastSelectedPort        string
-	available               bool
+	available               bool // Remains true across port changes until the source is lost.
 	generation              uint64
 	observed                bool
 	apply                   func(bool) error
@@ -119,7 +119,7 @@ func (c *TBC) EndSourceRun(generation uint64) (string, func()) {
 		return "", nil
 	}
 	qlf.resetGeneration()
-	c.evaluateState()
+	c.evaluateState(nil)
 	return qlf.lastSelectedPort, func() {
 		c.DrainSourceActions()
 		if qlf.apply != nil {
@@ -177,37 +177,46 @@ func (c *TBC) ObserveSource(ev event.Event, observation *event.PTPSourceObservat
 	}
 	wasAvailable := qlf.available
 	var result utils.QualificationResult
+	var disqualifyingOffset *float64
 	switch {
 	case observation.SourceLost:
 		qlf.available = false
 		result = qlf.state.Reset()
 	case observation.PortRole != nil:
 		role := *observation.PortRole
-		if !slices.Contains(qlf.configuredUpstreamPorts, ev.IFace) || role == parserconstants.PortRoleUnknown {
+		if !slices.Contains(qlf.configuredUpstreamPorts, ev.IFace) || role != parserconstants.PortRoleSlave {
 			return event.SourceQualification{}
 		}
-		if role == parserconstants.PortRoleSlave {
-			if qlf.lastSelectedPort == ev.IFace && qlf.available {
-				return event.SourceQualification{}
+		if qlf.lastSelectedPort == ev.IFace && qlf.available {
+			return event.SourceQualification{}
+		}
+		previousPort := qlf.lastSelectedPort
+		qlf.lastSelectedPort = ev.IFace
+		d := c.GetData(event.PTP4l)
+		if qlf.available {
+			// A port switch without source loss continues the same servo stream.
+			qlf.state.SwitchSource(qlf.source())
+			for _, detail := range d.Details {
+				if detail.IFace == previousPort {
+					detail.IFace = ev.IFace
+				}
 			}
-			qlf.lastSelectedPort = ev.IFace
+			result = utils.QualificationResult{Source: qlf.source(), Qualified: qlf.state.Qualified()}
+		} else {
 			qlf.available = true
-			// Old upstream details must not masquerade as a still-locked source.
-			d := c.GetData(event.PTP4l)
 			d.Details = nil
 			d.Window = utils.NewWindow(event.WindowSize)
-		} else if qlf.lastSelectedPort == ev.IFace && qlf.available {
-			qlf.available = false
-		} else {
-			return event.SourceQualification{}
+			result = qlf.state.Reset()
 		}
-		result = qlf.state.Reset()
 	default:
 		if observation.ServoState == "" || (ev.IFace != "" && ev.IFace != "master" && ev.IFace != qlf.lastSelectedPort) {
 			return event.SourceQualification{}
 		}
 		result = qlf.state.Evaluate(utils.QualificationSample{Source: qlf.source(), Offset: observation.Offset, ServoState: observation.ServoState,
 			SourceAvailable: qlf.available && (observation.ServoState == "s2" || observation.ServoState == "s3")})
+		if result.Changed && !result.Qualified {
+			disqualifyingOffset = &observation.Offset
+		}
 	}
 	if observation.ClockID != "" {
 		c.leadingClockData.clockID = observation.ClockID
@@ -216,7 +225,7 @@ func (c *TBC) ObserveSource(ev event.Event, observation *event.PTPSourceObservat
 	qlf.observed = true
 	decision := event.SourceQualification{SourceType: event.PTP4l, IFace: qlf.lastSelectedPort, Generation: qlf.generation, QualificationResult: result}
 	if result.Changed || qlf.available != wasAvailable || observation.SourceLost {
-		c.evaluateState()
+		c.evaluateState(disqualifyingOffset)
 	}
 	if inputChanged {
 		if result.Changed {

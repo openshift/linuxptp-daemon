@@ -23,6 +23,12 @@ var (
 			`\s+port\s+(?P<port_id>\d+)(?:\s+\((?P<port_name>[\d\w]+)\))?:` +
 			`\s+(?P<event>.+)`,
 	)
+	// ptp4l[639902.616]: [ptp4l.1.config:5] selected local clock b4e9b8.fffe.5ec390 as best master
+	localClockSelectedRegex = regexp.MustCompile(
+		`^ptp4l\[(?P<timestamp>\d+\.?\d*)\]:` +
+			`\s+\[(?P<config_name>.*\.\d+\.config):?(?P<serverity>\d*)\]` +
+			`\s+selected local clock [[:xdigit:]]{6}\.[[:xdigit:]]{4}\.[[:xdigit:]]{6} as best master$`,
+	)
 	// ptp4l[74737.942]: [ptp4l.0.config] rms 53 max 74 freq -16642 +/- 40 delay 1089 +/- 20
 	summaryPTP4LRegex = regexp.MustCompile(
 		`^ptp4l\[(?P<timestamp>\d+\.?\d*)\]:` +
@@ -147,6 +153,12 @@ func NewPTP4LExtractor() *BaseMetricsExtractor[*ptp4lParsed] {
 		ProcessNameStr: event.Ptp4lProcessName,
 		NewParsed:      func() *ptp4lParsed { return &ptp4lParsed{} },
 		RegexExtractorPairs: []RegexExtractorPair[*ptp4lParsed]{
+			{
+				Regex: localClockSelectedRegex,
+				Extractor: func(parsed *ptp4lParsed) (*Metrics, *PTPEvent, error) {
+					return nil, &PTPEvent{LocalClockSelected: true, Role: constants.PortRoleUnknown, Raw: parsed.Raw}, nil
+				},
+			},
 			{
 				Regex: ptp4lEventRegex,
 				Extractor: func(parsed *ptp4lParsed) (*Metrics, *PTPEvent, error) {
@@ -300,6 +312,7 @@ func determineRole(event string) (constants.PTPPortRole, constants.ClockState) {
 		return constants.PortRoleFaulty, constants.ClockStateHoldover
 	case strings.Contains(event, "SLAVE to UNCALIBRATED"),
 		strings.Contains(event, "MASTER to UNCALIBRATED"),
+		strings.Contains(event, "PASSIVE to UNCALIBRATED"),
 		strings.Contains(event, "LISTENING to UNCALIBRATED"):
 		return constants.PortRoleListening, constants.ClockStateHoldover
 	case strings.Contains(event, "SLAVE to MASTER"),

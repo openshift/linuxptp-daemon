@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -238,6 +239,11 @@ func processParsedEvent(process *ptpProcess, ptpEvent *parser.PTPEvent) {
 }
 
 func processPtp4lEvent(process *ptpProcess, ptpEvent *parser.PTPEvent) {
+	if ptpEvent.LocalClockSelected && process.sourceQualification != nil {
+		masterOffsetIface.set(process.configName, "")
+		slaveIface.set(process.configName, "")
+		return
+	}
 	// Update interface role metrics
 	if ptpEvent.PortID > 0 && ptpEvent.PortID <= len(process.ifaces) {
 		configName := strings.Replace(strings.Replace(process.messageTag, "]", "", 1), "[", "", 1)
@@ -253,10 +259,16 @@ func processPtp4lEvent(process *ptpProcess, ptpEvent *parser.PTPEvent) {
 		// Handle role-specific logic
 		switch ptpEvent.Role {
 		case parserconstants.PortRoleSlave:
+			if process.sourceQualification != nil && !slices.Contains(process.tBCAttributes.trIfaceNames, interfaceName) {
+				break
+			}
 			masterOffsetIface.set(configName, interfaceName)
 			slaveIface.set(configName, interfaceName)
 			deleteMasterPlaceholderMetrics(process.name)
 		case parserconstants.PortRoleFaulty, parserconstants.PortRoleListening:
+			if process.sourceQualification != nil {
+				break
+			}
 			// The active slave port lost its source: FAULTY = the port/link faulted; LISTENING = the master went away
 			// (announce timeout) while the link stayed up. Both mean the servo has no offset to track.
 			stateChanged := slaveIface.isFollowerIface(configName, interfaceName)

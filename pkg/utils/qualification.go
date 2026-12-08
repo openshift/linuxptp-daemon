@@ -105,6 +105,9 @@ func (s *QualificationState) Configure(config QualificationConfig) error {
 // Qualified returns evaluated source readiness, not aggregate clock lock.
 func (s *QualificationState) Qualified() bool { return s.qualified }
 
+// SwitchSource preserves the timing stream's qualification across a port switch.
+func (s *QualificationState) SwitchSource(source QualificationSource) { s.source = source }
+
 // Reset invalidates readiness and all source-specific history, retaining policy.
 func (s *QualificationState) Reset() QualificationResult {
 	wasQualified := s.qualified
