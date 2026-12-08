@@ -116,7 +116,8 @@ func processParsedMetrics(process *ptpProcess, ptpMetrics *parser.Metrics) {
 	// the single writer so the gauge does not go stale when phc2sys stops logging
 	// samples on HA dual-down.
 	if masterIfaceResolved && ptpMetrics.ClockState != "" &&
-		process.clockType != event.BC && process.clockType != event.OC && process.clockType != event.SysClock &&
+		process.clockType != event.BC && process.clockType != event.OC &&
+		!(process.name == event.Phc2SysProcessName && process.clockType == event.SysClock) &&
 		process.sourceQualification == nil {
 		updateClockStateMetrics(process.name, iface, string(ptpMetrics.ClockState), ptpMetrics.ServoState)
 	}

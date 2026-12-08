@@ -15,26 +15,31 @@ import (
 // the phc2sys log parser write clock_state{process="phc2sys",iface="CLOCK_REALTIME"}.
 //
 // clockmgr owns this series for BC/OC (as process="ptp4l") and, per OCPBUGS-149648,
-// for HA (clockType SysClock), where it mirrors the composite/E3 state. The log
-// parser must therefore skip BC/OC/SysClock. GM and T-BC are not HA and keep a
-// live phc2sys log stream, so the parser remains their writer.
+// for the HA phc2sys (process="phc2sys", clockType SysClock), where it mirrors the
+// composite/E3 state. The log parser must therefore skip BC/OC and the HA phc2sys
+// SysClock series. GM and T-BC are not HA and keep a live phc2sys log stream, so the
+// parser remains their writer. A ts2phc process also carries clockType SysClock in an
+// HA profile, but clockmgr does not mirror its interface series, so the parser must
+// keep writing it (the exclusion is scoped to phc2sys, not all SysClock processes).
 func TestProcessParsedMetrics_CLOCKREALTIMEOwnership(t *testing.T) {
 	InitializeOffsetMaps()
 	for _, tt := range []struct {
+		procName   string
 		clockType  event.ClockType
 		wantWrites bool
 	}{
-		{event.GM, true},         // GM phc2sys keeps logging CLOCK_REALTIME: parser writes.
-		{event.TBC, true},        // T-BC phc2sys (clockType T-BC) also logs: parser writes.
-		{event.SysClock, false},  // HA phc2sys: clockmgr owns the series (the fix).
-		{event.BC, false},        // Pre-existing: clockmgr owns BC clock_state.
-		{event.OC, false},        // Pre-existing: clockmgr owns OC clock_state.
-		{event.ClockUnset, true}, // No clock type: unchanged default (parser writes).
+		{event.Phc2SysProcessName, event.GM, true},         // GM phc2sys keeps logging CLOCK_REALTIME: parser writes.
+		{event.Phc2SysProcessName, event.TBC, true},        // T-BC phc2sys (clockType T-BC) also logs: parser writes.
+		{event.Phc2SysProcessName, event.SysClock, false},  // HA phc2sys: clockmgr owns the series (the fix).
+		{event.Ts2PhcProcessName, event.SysClock, true},    // HA ts2phc SysClock: clockmgr does not mirror it, parser writes.
+		{event.Phc2SysProcessName, event.BC, false},        // Pre-existing: clockmgr owns BC clock_state.
+		{event.Phc2SysProcessName, event.OC, false},        // Pre-existing: clockmgr owns OC clock_state.
+		{event.Phc2SysProcessName, event.ClockUnset, true}, // No clock type: unchanged default (parser writes).
 	} {
-		t.Run(string(tt.clockType)+"/"+boolName(tt.wantWrites), func(t *testing.T) {
+		t.Run(tt.procName+"/"+string(tt.clockType)+"/"+boolName(tt.wantWrites), func(t *testing.T) {
 			previousNodeName := NodeName
-			NodeName = "clock-realtime-ownership-" + string(tt.clockType)
-			labels := []string{event.Phc2SysProcessName, NodeName, clockRealTime}
+			NodeName = "clock-realtime-ownership-" + tt.procName + "-" + string(tt.clockType)
+			labels := []string{tt.procName, NodeName, clockRealTime}
 			ClockState.DeleteLabelValues(labels...)
 			t.Cleanup(func() {
 				ClockState.DeleteLabelValues(labels...)
@@ -42,7 +47,7 @@ func TestProcessParsedMetrics_CLOCKREALTIMEOwnership(t *testing.T) {
 			})
 
 			process := &ptpProcess{
-				ExecProcess:       ExecProcess{name: event.Phc2SysProcessName, eventCh: make(chan event.Event, 10)},
+				ExecProcess:       ExecProcess{name: tt.procName, eventCh: make(chan event.Event, 10)},
 				clockType:         tt.clockType,
 				ptpClockThreshold: &ptpv1.PtpClockThreshold{MaxOffsetThreshold: 100},
 			}
@@ -54,7 +59,7 @@ func TestProcessParsedMetrics_CLOCKREALTIMEOwnership(t *testing.T) {
 
 			wrote := ClockState.DeleteLabelValues(labels...)
 			assert.Equal(t, tt.wantWrites, wrote,
-				"clockType %s: parser writing CLOCK_REALTIME clock_state = %v, want %v", tt.clockType, wrote, tt.wantWrites)
+				"process %s clockType %s: parser writing CLOCK_REALTIME clock_state = %v, want %v", tt.procName, tt.clockType, wrote, tt.wantWrites)
 		})
 	}
 }
