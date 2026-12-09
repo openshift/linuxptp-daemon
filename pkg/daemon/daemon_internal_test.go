@@ -480,6 +480,71 @@ func Test_applyProfile_DualNICBCHAClockType(t *testing.T) {
 	}
 }
 
+func Test_applyProfile_DualNICBCHA_MissingMembers(t *testing.T) {
+	ct := NewCondiitonsTester(t, event.BC)
+	configDir := configPrefix
+	bc1Conf := "[global]\n[ens1f0]\nmasterOnly 0\n[ens1f1]\nmasterOnly 1\n"
+	bc2Conf := "[global]\n[ens2f0]\nmasterOnly 0\n[ens2f1]\nmasterOnly 1\n"
+	ocConf := "[global]\n[ens3f0]\nmasterOnly 0\n"
+	ptp4lOpts := "-m"
+	noPtp4l := ""
+	phc2sysOpts := "-a -r -m -l 7 -n 24 "
+	bc1 := ptpv1.PtpProfile{Name: stringPointer("bc1"), Ptp4lConf: &bc1Conf, Ptp4lOpts: &ptp4lOpts, PtpSettings: map[string]string{"unitTest": configDir}}
+	bc2 := ptpv1.PtpProfile{Name: stringPointer("bc2"), Ptp4lConf: &bc2Conf, Ptp4lOpts: &ptp4lOpts, PtpSettings: map[string]string{"unitTest": configDir}}
+	oc1 := ptpv1.PtpProfile{Name: stringPointer("oc1"), Ptp4lConf: &ocConf, Ptp4lOpts: &ptp4lOpts, PtpSettings: map[string]string{"unitTest": configDir}}
+	ha := ptpv1.PtpProfile{Name: stringPointer("ha"), Ptp4lOpts: &noPtp4l, Phc2sysOpts: &phc2sysOpts,
+		PtpSettings: map[string]string{"unitTest": configDir, PTP_HA_IDENTIFIER: "bc1,bc2"}}
+
+	dn := NewDaemonForTests(&ReadyTracker{}, ct.pm)
+	// Exercise the production apply/configuration path without executing ptp4l,
+	// phc2sys, or pmc, which are not available in the unit-test environment.
+	dn.cancel()
+	dn.ptpUpdate = &LinuxPTPConfUpdate{}
+	dn.hwconfigs = &[]ptpv1.HwConfig{}
+	dn.refreshNodePtpDevice = new(bool)
+	dn.interfaceResolver = network.NewInterfaceResolverWithInterfaces(nil)
+	dn.hardwareConfigManager = hardwareconfig.NewHardwareConfigManager(fake.NewClientset(), "default", dn.interfaceResolver)
+	dn.pluginManager, _ = registerPlugins(nil)
+	ct.pm.daemon = dn
+
+	apply := func(profiles ...ptpv1.PtpProfile) {
+		t.Helper()
+		dn.ptpUpdate.NodeProfiles = profiles
+		require.NoError(t, dn.applyNodePTPProfiles())
+	}
+	processConfig := func(processName, profileName string) string {
+		t.Helper()
+		for _, p := range ct.pm.process {
+			if p.Name() == processName && p.Profile() != nil && p.Profile().Name != nil && *p.Profile().Name == profileName {
+				return p.ConfigName()
+			}
+		}
+		return ""
+	}
+
+	// Establish the two-member HA clock, then remove one member while the HA
+	// profile still references it. The real apply path must recompose the clock
+	// from the survivor instead of returning after teardown.
+	apply(bc1, bc2, ha)
+	apply(bc2, ha)
+	assert.Empty(t, processConfig(event.Ptp4lProcessName, "bc1"))
+	bc2Cfg := processConfig(event.Ptp4lProcessName, "bc2")
+	require.NotEmpty(t, bc2Cfg)
+	haCfg := processConfig(event.Phc2SysProcessName, "ha")
+	require.NotEmpty(t, haCfg)
+	haClock := ct.pm.clockMgr.GetClock(haCfg)
+	require.NotNil(t, haClock)
+	assert.Contains(t, haClock.ConfigNames(), bc2Cfg)
+
+	// When both HA members are missing, HA assembly is skipped but unrelated
+	// profiles must still be applied.
+	apply(oc1, ha)
+	assert.Empty(t, processConfig(event.Phc2SysProcessName, "ha"))
+	ocCfg := processConfig(event.Ptp4lProcessName, "oc1")
+	require.NotEmpty(t, ocCfg)
+	assert.NotNil(t, ct.pm.clockMgr.GetClock(ocCfg))
+}
+
 func Test_applyProfile_TGM(t *testing.T) {
 	defer clean(t)
 	mkPath(t)
@@ -875,15 +940,30 @@ func TestNewProfileTopology(t *testing.T) {
 		assert.True(t, topology.isHAMember("bc1"))
 		assert.True(t, topology.isHAMember("bc2"))
 	})
-	t.Run("HA profile referencing a missing member fails", func(t *testing.T) {
+	t.Run("HA profile referencing a missing member drops it", func(t *testing.T) {
 		profiles := []ptpv1.PtpProfile{
 			{Name: stringPointer("bc1")},
 			{Name: stringPointer("ha"), Phc2sysOpts: &phc2sysOpts,
 				PtpSettings: map[string]string{PTP_HA_IDENTIFIER: "bc1,bc2"}},
 		}
 
-		_, err := NewProfileTopology(profiles)
-		require.Error(t, err)
+		topology, err := NewProfileTopology(profiles)
+		require.NoError(t, err)
+		assert.Equal(t, "ha", topology.haProfile)
+		assert.ElementsMatch(t, []string{"bc1"}, topology.haMembers)
+		assert.True(t, topology.isHAMember("bc1"))
+		assert.False(t, topology.isHAMember("bc2"))
+	})
+	t.Run("HA profile with all members missing does not fail", func(t *testing.T) {
+		profiles := []ptpv1.PtpProfile{
+			{Name: stringPointer("ha"), Phc2sysOpts: &phc2sysOpts,
+				PtpSettings: map[string]string{PTP_HA_IDENTIFIER: "bc1,bc2"}},
+		}
+
+		topology, err := NewProfileTopology(profiles)
+		require.NoError(t, err)
+		assert.Equal(t, "ha", topology.haProfile)
+		assert.Empty(t, topology.haMembers)
 	})
 	t.Run("Multiple HA profiles fails", func(t *testing.T) {
 		profiles := []ptpv1.PtpProfile{
