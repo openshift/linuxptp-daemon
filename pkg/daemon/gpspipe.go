@@ -42,6 +42,7 @@ type GpsPipe struct {
 
 	profileGeneration *event.ProfileGeneration
 	state             process.State
+	hasRun            bool // reached Running since the last intentional start
 	profile           *ptpv1.PtpProfile
 	conditions        map[process.Action]process.Condition
 	wg                sync.WaitGroup
@@ -133,6 +134,10 @@ func (gp *GpsPipe) Stop() error {
 	glog.Infof("stopping %s...", gp.name)
 	gp.execMutex.Lock()
 	st := gp.state
+	// A dead process is intentionally stopped; the next start is not a recovery.
+	if st == process.Dead {
+		gp.state = process.Stopped
+	}
 	if st == process.Created || st == process.Stopping || st == process.Stopped || st == process.Dead {
 		gp.execMutex.Unlock()
 		glog.Infof("%s is already stopped", gp.name)
@@ -170,6 +175,8 @@ func (gp *GpsPipe) Start(_ context.Context) error {
 	case process.Stopping:
 		gp.execMutex.Unlock()
 		return fmt.Errorf("%s is stopping", gp.name)
+	case process.Stopped:
+		gp.hasRun = false
 	}
 	gp.stopCh = make(chan struct{})
 	if gp.cmd != nil {
@@ -192,11 +199,18 @@ func (gp *GpsPipe) run() {
 	go func() {
 		defer gp.wg.Done()
 		defer func() {
-			if gp.State() == process.Stopping {
-				gp.setState(process.Stopped)
+			// Decide the terminal state under one lock hold so Stop cannot interleave.
+			gp.execMutex.Lock()
+			stopped := gp.state == process.Stopping
+			if stopped {
+				gp.state = process.Stopped
+			} else {
+				gp.state = process.Dead
+			}
+			gp.execMutex.Unlock()
+			if stopped {
 				glog.Infof("Process %s terminated", gp.name)
 			} else {
-				gp.setState(process.Dead)
 				glog.Infof("Process %s exited unexpectedly", gp.name)
 			}
 			gp.ProcessStatus(PtpProcessDown)
@@ -240,6 +254,10 @@ func (gp *GpsPipe) run() {
 			return
 		}
 		gp.state = process.Running
+		if gp.hasRun && gp.profileGeneration.Active() {
+			processRestartCounter(gp.Name(), gp.ConfigName()).Inc()
+		}
+		gp.hasRun = true
 		gp.execMutex.Unlock()
 		gp.ProcessStatus(PtpProcessUp)
 		sendProcessStatusEvent(gp.profileGeneration, gp.eventCh, event.GPSPIPE, cfgNameFromMessageTag(gp.messageTag), gp.ClockType(), "", PtpProcessUp)

@@ -1639,11 +1639,14 @@ func (dn *Daemon) setupDPLL(nodeProfile *ptpv1.PtpProfile, clockType event.Clock
 			// here we have multiple dpll objects identified by clock id
 			// depends on will be either PPS or  GNSS,
 			// ONLY the one with GNSS dependency will go to HOLDOVER
+			processCfg := processConfigFor(dprocess, clockType, dn.processManager.eventsIn)
 			dpllDaemon := dpll.NewDpll(clockID, deviceLocalMaxHoldoverOffSet, deviceLocalHoldoverTimeout,
 				deviceMaxInSpecOffset, iface.Name, eventSource, dpll.NONE, dn.GetPhaseOffsetPinFilter(nodeProfile),
 				// Used only in T-BC in-sync condition:
 				inSyncConditionTh, inSyncConditionTimes, flags,
-				processConfigFor(dprocess, clockType, dn.processManager.eventsIn), nodeProfile)
+				processCfg, nodeProfile, dpll.WithRestartCallback(func() {
+					processRestartCounter(event.DpllProcessName, processCfg.ConfigName).Inc()
+				}))
 			glog.Infof("depending on %s", dpllDaemon.DependsOn())
 			updateTBCDPLLThresholdMetrics(Threshold, NodeName, nodeProfile, iface, flags, tbcDPLLThresholds{
 				inSyncThreshold: inSyncConditionTh, inSyncSamples: inSyncConditionTimes,

@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,31 +15,57 @@ import (
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/event"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/pmc"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/protocol"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/stretchr/testify/require"
 )
 
-// discardWriteCloser absorbs all writes without blocking (used as SpawnGeneric In).
-type discardWriteCloser struct{}
+const pmcSubscriptionReply = `	000000.fffe.000000-0 seq 1 RESPONSE MANAGEMENT SUBSCRIBE_EVENTS_NP
+		duration               0
+		NOTIFY_PORT_STATE      off
+		NOTIFY_TIME_SYNC       off
+		NOTIFY_PARENT_DATA_SET on
+`
+const pmcCMLDSReply = "\t\tNOTIFY_CMLDS           off\n"
+const pmcSetSubscribeCommand = "SET SUBSCRIBE_EVENTS_NP duration -1 NOTIFY_PORT_STATE off NOTIFY_TIME_SYNC off NOTIFY_PARENT_DATA_SET on NOTIFY_CMLDS off\n"
 
-func (discardWriteCloser) Write(p []byte) (int, error) { return len(p), nil }
-func (discardWriteCloser) Close() error                { return nil }
+type pmcSubscriptionResponder struct {
+	expected     string
+	output       io.Writer
+	reply        string
+	closeMonitor func() error
+}
+
+func (r pmcSubscriptionResponder) Write(command []byte) (int, error) {
+	if string(command) != r.expected {
+		return 0, fmt.Errorf("unexpected PMC command: %q", command)
+	}
+	if r.reply == "" {
+		return len(command), r.closeMonitor()
+	}
+	_, err := io.WriteString(r.output, r.reply)
+	return len(command), err
+}
+
+func (r pmcSubscriptionResponder) Close() error { return nil }
 
 // testPMCMonitor provides mock getMonitor and a MockClient for PMCProcess tests.
 type testPMCMonitor struct {
-	t         *testing.T
-	killCh    chan struct{}
-	pollCount atomic.Int32
-	calls     atomic.Int32
-	pmc       *daemon.PMCProcess
-	maxPolls  int32
-	mock      *pmc.MockClient
+	t                *testing.T
+	subscribeCommand string
+	killMu           sync.Mutex
+	killCh           chan struct{} // kill channel of the latest monitor, cleared when it exits
+	pollCount        atomic.Int32
+	pmc              *daemon.PMCProcess
+	maxPolls         int32
+	mock             *pmc.MockClient
 }
 
 //nolint:unparam
 func newTestPMCMonitor(t *testing.T, maxPolls int32) *testPMCMonitor {
 	m := &testPMCMonitor{
-		t:        t,
-		killCh:   make(chan struct{}),
-		maxPolls: maxPolls,
+		t:                t,
+		subscribeCommand: pmcSetSubscribeCommand,
+		maxPolls:         maxPolls,
 	}
 	m.mock = &pmc.MockClient{
 		ParentDSErr: fmt.Errorf("test: poll disabled"),
@@ -49,44 +77,65 @@ func (m *testPMCMonitor) client() pmc.Client {
 	return &countingPMCClient{MockClient: m.mock, monitor: m}
 }
 
-func (m *testPMCMonitor) getMonitor(_ string) (*expect.GExpect, <-chan error, error) {
-	call := m.calls.Add(1)
+// killLatest terminates the most recently created monitor instance.
+func (m *testPMCMonitor) killLatest() {
+	m.killMu.Lock()
+	defer m.killMu.Unlock()
+	if m.killCh != nil {
+		ch := m.killCh
+		m.killCh = nil
+		close(ch)
+	}
+}
 
+func (m *testPMCMonitor) getMonitor(_ string) (*expect.GExpect, <-chan error, error) {
+	return m.getMonitorWithReply(pmcSubscriptionReply + pmcCMLDSReply)
+}
+
+func (m *testPMCMonitor) getMonitorWithReply(reply string) (*expect.GExpect, <-chan error, error) {
 	pr, pw := io.Pipe()
 
 	alive := &atomic.Bool{}
 	alive.Store(true)
 	doneCh := make(chan struct{})
+	closeMonitor := sync.OnceValue(func() error {
+		alive.Store(false)
+		close(doneCh)
+		return pw.Close()
+	})
 
 	exp, errCh, err := expect.SpawnGeneric(&expect.GenOptions{
-		In:  discardWriteCloser{},
+		In:  pmcSubscriptionResponder{expected: m.subscribeCommand, output: pw, reply: reply, closeMonitor: closeMonitor},
 		Out: pr,
 		Wait: func() error {
 			<-doneCh
 			return nil
 		},
-		Close: func() error {
-			alive.Store(false)
-			select {
-			case <-doneCh:
-			default:
-				close(doneCh)
-			}
-			return pw.Close()
-		},
+		Close: closeMonitor,
 		Check: func() bool { return alive.Load() },
 	}, 10*time.Minute, expect.CheckDuration(100*time.Millisecond))
 	if err != nil {
 		return nil, nil, err
 	}
 
-	// Only the first monitor instance gets a kill trigger
-	if call == 1 {
-		go func() {
-			<-m.killCh
-			exp.Close()
+	kill := make(chan struct{})
+	m.killMu.Lock()
+	m.killCh = kill
+	m.killMu.Unlock()
+	go func() {
+		defer func() {
+			m.killMu.Lock()
+			if m.killCh == kill {
+				m.killCh = nil
+			}
+			m.killMu.Unlock()
 		}()
-	}
+		select {
+		case <-kill:
+			_ = exp.Close()
+		case <-doneCh:
+		}
+	}()
 
 	return exp, errCh, nil
 }
@@ -154,7 +203,7 @@ func TestMonitorNoOrphanAfterProcessDeath(t *testing.T) {
 	})
 
 	// Simulate process death
-	close(mock.killCh)
+	mock.killLatest()
 
 	// Wait for death to propagate through CloseExpect (~500ms) and monitor restart
 	time.Sleep(2 * time.Second)
@@ -198,6 +247,106 @@ func TestCmdStopIdempotent(t *testing.T) {
 	waitFor(t, 5*time.Second, "process stopped", func() bool {
 		return proc.Stopped()
 	})
+}
+
+func TestPMCCountsOnlyConfirmedCrashRecovery(t *testing.T) {
+	mock := newTestPMCMonitor(t, 50)
+	pmc.SetMock(mock.client())
+	t.Cleanup(pmc.ResetMock)
+
+	events := make(chan event.Event, 8)
+	attempt := 0
+	proc := daemon.NewTestPMCProcess("ptp4l.pmc-restart-test.config", event.OC, events,
+		func(cfgName string) (*expect.GExpect, <-chan error, error) {
+			attempt++
+			switch attempt {
+			case 1:
+				return nil, nil, fmt.Errorf("mock monitor initialization failed")
+			case 2:
+				// Older linuxptp does not report NOTIFY_CMLDS.
+				return mock.getMonitorWithReply(pmcSubscriptionReply)
+			case 3:
+				return mock.getMonitorWithReply("")
+			default:
+				return mock.getMonitor(cfgName)
+			}
+		})
+	mock.pmc = proc
+	labels := []string{proc.Name(), daemon.NodeName, proc.ConfigName()}
+	counter := daemon.ProcessRestartCount.WithLabelValues(labels...)
+	t.Cleanup(func() {
+		_ = proc.Stop()
+		daemon.ProcessRestartCount.DeleteLabelValues(labels...)
+	})
+
+	waitStatus := func(want int64) {
+		t.Helper()
+		select {
+		case ev := <-events:
+			require.Equal(t, &event.ProcessStatusData{Status: want}, ev.Data)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for PMC status %d", want)
+		}
+	}
+	start := func(want int64) {
+		t.Helper()
+		require.NoError(t, proc.Start(t.Context()))
+		waitStatus(want)
+	}
+
+	start(daemon.PtpProcessDown)
+	start(daemon.PtpProcessUp)
+	require.Zero(t, testutil.ToFloat64(counter), "first confirmed subscription does not count")
+	mock.killLatest()
+	waitStatus(daemon.PtpProcessDown)
+	start(daemon.PtpProcessDown)
+	require.Zero(t, testutil.ToFloat64(counter), "exit before the subscription reply does not count")
+	start(daemon.PtpProcessUp)
+	require.Equal(t, float64(1), testutil.ToFloat64(counter))
+
+	mock.killLatest()
+	waitStatus(daemon.PtpProcessDown)
+	require.NoError(t, proc.Stop())
+	start(daemon.PtpProcessUp)
+	require.Equal(t, float64(1), testutil.ToFloat64(counter), "stop after a crash makes the next start intentional")
+
+	// A stop racing the exit must not count the next start either.
+	mock.killLatest()
+	stoppedErr := make(chan error, 1)
+	go func() { stoppedErr <- proc.Stop() }()
+	waitStatus(daemon.PtpProcessDown)
+	require.NoError(t, <-stoppedErr)
+	start(daemon.PtpProcessUp)
+	require.Equal(t, float64(1), testutil.ToFloat64(counter), "stop concurrent with the exit is not a crash recovery")
+}
+
+func TestPMCConfirmsSubscriptionWithoutCMLDS(t *testing.T) {
+	mock := newTestPMCMonitor(t, 50)
+	mock.subscribeCommand = strings.Replace(pmcSetSubscribeCommand, "NOTIFY_CMLDS off", "NOTIFY_CMLDS on", 1)
+	pmc.SetMock(mock.client())
+	t.Cleanup(pmc.ResetMock)
+
+	events := make(chan event.Event, 8)
+	proc := daemon.NewTestPMCProcess("ptp4l.pmc-cmlds-test.config", event.OC, events,
+		func(string) (*expect.GExpect, <-chan error, error) {
+			return mock.getMonitorWithReply(pmcSubscriptionReply)
+		}, true)
+	mock.pmc = proc
+	t.Cleanup(func() { _ = proc.Stop() })
+
+	// CMLDS monitoring enabled against a ptp4l that does not report NOTIFY_CMLDS.
+	require.NoError(t, proc.Start(t.Context()))
+	waitPMCStatus(t, events, daemon.PtpProcessUp)
+}
+
+func waitPMCStatus(t *testing.T, events <-chan event.Event, want int64) {
+	t.Helper()
+	select {
+	case ev := <-events:
+		require.Equal(t, &event.ProcessStatusData{Status: want}, ev.Data)
+	case <-time.After(6 * time.Second):
+		t.Fatalf("timed out waiting for PMC status %d", want)
+	}
 }
 
 func TestCmdStopThenStartRuns(t *testing.T) {

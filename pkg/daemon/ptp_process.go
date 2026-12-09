@@ -45,6 +45,7 @@ type ExecProcess struct {
 	stopCh            chan struct{}
 	conditions        map[process.Action]process.Condition
 	state             process.State
+	hasRun            bool // reached Running since the last intentional start
 	wg                sync.WaitGroup
 	execMutex         sync.RWMutex
 }
@@ -215,6 +216,9 @@ func (p *ptpProcess) Start(ctx context.Context) error {
 		p.execMutex.Unlock()
 		return err
 	}
+	if st == process.Stopped {
+		p.hasRun = false
+	}
 	p.stopCh = make(chan struct{})
 	done := make(chan struct{})
 	p.runDone = done
@@ -274,6 +278,11 @@ func (p *ptpProcess) run(done chan struct{}) {
 		return
 	}
 	p.state = process.Running
+	// Dead also covers failed launches, so only a previous successful run qualifies.
+	if p.hasRun && p.profileGeneration.Active() {
+		processRestartCounter(p.Name(), p.ConfigName()).Inc()
+	}
+	p.hasRun = true
 	p.execMutex.Unlock()
 	processStatus(p.name, p.messageTag, PtpProcessUp)
 	sendProcessStatusEvent(p.profileGeneration, p.eventCh, event.EventSource(p.name), p.configName, p.clockType, "", PtpProcessUp)

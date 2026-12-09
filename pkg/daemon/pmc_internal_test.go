@@ -8,12 +8,14 @@ import (
 )
 
 // NewTestPMCProcess creates a PMCProcess with injectable dependencies for testing.
+// The optional argument enables CMLDS monitoring.
 func NewTestPMCProcess(
 	configFileName string, clockType event.ClockType,
 	eventCh chan<- event.Event,
 	getMonitorFn func(string) (*expect.GExpect, <-chan error, error),
+	monitorCMLDS ...bool,
 ) *PMCProcess {
-	return &PMCProcess{
+	p := &PMCProcess{
 		configFileName:    configFileName,
 		messageTag:        "[" + configFileName + ":{level}]",
 		monitorParentData: true,
@@ -23,4 +25,8 @@ func NewTestPMCProcess(
 		profile:           &ptpv1.PtpProfile{},
 		getMonitorFn:      getMonitorFn,
 	}
+	if len(monitorCMLDS) > 0 {
+		p.monitorCMLDS = monitorCMLDS[0]
+	}
+	return p
 }

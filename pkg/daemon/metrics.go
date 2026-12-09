@@ -179,7 +179,7 @@ var (
 			Namespace: PTPNamespace,
 			Subsystem: PTPSubsystem,
 			Name:      "process_restart_count",
-			Help:      "",
+			Help:      "Successful process restarts after unexpected exits, cumulative since daemon start",
 		}, []string{"process", "node", "config"})
 
 	// PTPHAMetrics metrics to show current ha profiles
@@ -719,10 +719,11 @@ func UpdateClockClassMetrics(cfgName string, clockClass float64) {
 func UpdateProcessStatusMetrics(process, cfgName string, status int64) {
 	ProcessStatus.With(prometheus.Labels{
 		"process": process, "node": NodeName, "config": cfgName}).Set(float64(status))
-	if status == PtpProcessUp {
-		ProcessRestartCount.With(prometheus.Labels{
-			"process": process, "node": NodeName, "config": cfgName}).Inc()
-	}
+}
+
+func processRestartCounter(process, cfgName string) prometheus.Counter {
+	return ProcessRestartCount.With(prometheus.Labels{
+		"process": process, "node": NodeName, "config": cfgName})
 }
 
 func UpdateSynceClockQlMetrics(process, cfgName string, iface string, network_option int, device string, value int) {
@@ -812,9 +813,6 @@ func deleteOsClockStateMetrics(profiles map[string][]string) {
 func deleteProcessStatusMetrics(config, process string) {
 	ProcessStatus.Delete(prometheus.Labels{
 		"process": process, "node": NodeName, "config": config})
-	ProcessRestartCount.Delete(prometheus.Labels{
-		"process": process, "node": NodeName, "config": config})
-
 }
 func extractPTP4lEventState(output string) (portId int, role ptpPortRole) {
 	replacer := strings.NewReplacer("[", " ", "]", " ", ":", " ")

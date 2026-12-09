@@ -63,6 +63,7 @@ type GPSD struct {
 	// can be overridden in tests to inject a fake command.
 	cmdRunner  func(ctx context.Context, name string, args ...string) *exec.Cmd
 	state      process.State
+	hasRun     bool // reached Running since the last intentional start
 	profile    *ptpv1.PtpProfile
 	conditions map[process.Action]process.Condition
 	wg         sync.WaitGroup
@@ -282,6 +283,10 @@ func (g *GPSD) run() {
 			return
 		}
 		g.state = process.Running
+		if g.hasRun && g.monitorCtx.Err() == nil && g.processConfig.ProfileGeneration.Active() {
+			processRestartCounter(g.Name(), g.ConfigName()).Inc()
+		}
+		g.hasRun = true
 		g.execMutex.Unlock()
 		g.ProcessStatus(PtpProcessUp)
 		sendProcessStatusEvent(g.processConfig.ProfileGeneration, g.eventCh, event.GPSD, cfgNameFromMessageTag(g.messageTag), g.ClockType(), g.gmInterface, PtpProcessUp)
@@ -305,6 +310,8 @@ func (g *GPSD) Start(ctx context.Context) error {
 	case process.Stopping:
 		g.execMutex.Unlock()
 		return fmt.Errorf("%s is stopping", g.name)
+	case process.Stopped:
+		g.hasRun = false
 	}
 	g.stopCh = make(chan struct{})
 	if g.cmd != nil {

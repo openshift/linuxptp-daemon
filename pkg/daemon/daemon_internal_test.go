@@ -1913,13 +1913,16 @@ func TestDeleteMetrics_CleansPhc2sysProcessSeries(t *testing.T) {
 			ProcessRestartCount.Reset()
 
 			UpdateProcessStatusMetrics(event.Phc2SysProcessName, tt.metricCfgName, PtpProcessUp)
+			counter := processRestartCounter(event.Phc2SysProcessName, tt.metricCfgName)
+			counter.Inc()
 			assert.Equal(t, 1, testutil.CollectAndCount(ProcessStatus))
 			assert.Equal(t, 1, testutil.CollectAndCount(ProcessRestartCount))
 
 			deleteMetrics(nil, nil, event.Phc2SysProcessName, "phc2sys.1.config", "[ptp4l.1.config:{level}]")
 
 			assert.Equal(t, 0, testutil.CollectAndCount(ProcessStatus))
-			assert.Equal(t, 0, testutil.CollectAndCount(ProcessRestartCount))
+			assert.Equal(t, 1, testutil.CollectAndCount(ProcessRestartCount))
+			assert.Equal(t, float64(1), testutil.ToFloat64(counter))
 		})
 	}
 }
