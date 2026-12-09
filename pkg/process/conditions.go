@@ -16,12 +16,13 @@ import (
 // ClockStates and the OS states are kept separate: a source's readiness must not
 // depend on a composite state that includes a process it is about to start.
 type EventStats struct {
-	Windows         map[string]map[event.EventSource]utils.ROWindow
-	States          map[string]map[event.EventSource]event.PTPState
-	ClockStates     map[string]event.PTPState
-	OSClockState    event.PTPState
-	OSClockE3State  event.PTPState
-	SourceQualified map[string]bool // explicit upstream readiness, not composite clock lock
+	ProfileGenerationID uint64
+	Windows             map[string]map[event.EventSource]utils.ROWindow
+	States              map[string]map[event.EventSource]event.PTPState
+	ClockStates         map[string]event.PTPState
+	OSClockState        event.PTPState
+	OSClockE3State      event.PTPState
+	SourceQualified     map[string]bool // explicit upstream readiness, not composite clock lock
 }
 
 // StatsRequest identifies a clock source whose evaluated state and optional
@@ -58,7 +59,7 @@ type Condition interface {
 }
 
 // GetCondition returns the condition for action. If no condition is
-// configured, fallback is returned. Missing Restart reuses Start's condition.
+// configured, fallback is returned. Recover inherits Restart, which inherits Start.
 func GetCondition(p Process, a Action, fallback Condition) Condition {
 	if p == nil {
 		return fallback
@@ -73,6 +74,12 @@ func GetCondition(p Process, a Action, fallback Condition) Condition {
 		return c
 	}
 
+	if a == ActionRecover {
+		a = ActionRestart
+		if c := conds[a]; c != nil {
+			return c
+		}
+	}
 	if a == ActionRestart {
 		if c, ok := conds[ActionStart]; ok && c != nil {
 			return c

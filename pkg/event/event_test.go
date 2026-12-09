@@ -15,6 +15,7 @@ import (
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/event"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/ipc"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/leap"
+	parserconstants "github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/parser/constants"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/pmc"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/protocol"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/testhelpers"
@@ -348,6 +349,21 @@ func bcEvent(cfgName string, source event.EventSource, data event.EventData) eve
 	}
 }
 
+// qualifyTBCInput supplies the selected-port and servo observations normally sent by ptp4l.
+func qualifyTBCInput(t *testing.T, cm *clockmgr.ClockManager, ch chan<- event.Event, cfg, iface string) uint64 {
+	t.Helper()
+	generation, err := cm.ConfigureSourceQualification(cfg, []string{iface}, utils.QualificationConfig{
+		QualifiedThreshold: 100, DisqualifiedThreshold: 100, QualifiedSamples: 1, DisqualifiedSamples: 1}, nil)
+	require.NoError(t, err)
+	for _, observation := range []*event.PTPSourceObservation{
+		{Generation: generation, PortRole: utils.ToPtr(parserconstants.PortRoleSlave)},
+		{Generation: generation, ServoState: "s2", Offset: 10},
+	} {
+		ch <- event.Event{Source: event.PTP4l, CfgName: cfg, IFace: iface, ClockType: event.TBC, Data: observation}
+	}
+	return generation
+}
+
 func TestTBCClockClassThroughProcessEvents(t *testing.T) {
 	pmcMock := &pmc.MockClient{
 		ParentTimeCurrentDSResult: pmc.ParentTimeCurrentDS{
@@ -414,6 +430,7 @@ func TestTBCClockClassThroughProcessEvents(t *testing.T) {
 	}
 
 	// First PTP4l event carries downstream port configuration
+	generation := qualifyTBCInput(t, eventManager, eChannel, bcCfgPTP4l, "ens1f0")
 	eChannel <- bcEvent(bcCfgPTP4l, event.PTP4l, &event.StateData{
 		State: event.PTP_LOCKED, ClockID: testClockID,
 	})
@@ -434,7 +451,7 @@ func TestTBCClockClassThroughProcessEvents(t *testing.T) {
 		"expected clock class 6 after BC reaches LOCKED")
 
 	// Phase 2: PTP4l source lost triggers LOCKED→HOLDOVER (class 135)
-	eChannel <- bcEvent(bcCfgPTP4l, event.PTP4l, &event.OffsetData{State: event.PTP_FREERUN, Offset: 10, SourceLost: true})
+	eChannel <- bcEvent(bcCfgPTP4l, event.PTP4l, &event.PTPSourceObservation{Generation: generation, SourceLost: true})
 
 	assert.True(t, waitForMetric(clockClassGauge, 135),
 		"expected clock class 135 after BC enters HOLDOVER")
@@ -562,6 +579,7 @@ func TestTBCClockClassMetric(t *testing.T) {
 	}
 
 	// Fill PTP4l window
+	generation := qualifyTBCInput(t, eventManager, eChannel, bcCfgPTP4l, "ens1f0")
 	eChannel <- bcEvent(bcCfgPTP4l, event.PTP4l, &event.StateData{
 		State: event.PTP_LOCKED, ClockID: testClockID,
 	})
@@ -579,7 +597,7 @@ func TestTBCClockClassMetric(t *testing.T) {
 		"expected clock class metric = 6 for %s after LOCKED", bcCfgPTP4l)
 
 	// PTP4l source lost → LOCKED→HOLDOVER (class 135)
-	eChannel <- bcEvent(bcCfgPTP4l, event.PTP4l, &event.OffsetData{State: event.PTP_FREERUN, Offset: 10, SourceLost: true})
+	eChannel <- bcEvent(bcCfgPTP4l, event.PTP4l, &event.PTPSourceObservation{Generation: generation, SourceLost: true})
 
 	assert.True(t, waitForMetric(clockClassGauge, 135),
 		"expected clock class metric = 135 for %s after HOLDOVER", bcCfgPTP4l)
@@ -898,6 +916,7 @@ func TestMultiClockIPCIsolation(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 
+	generation := qualifyTBCInput(t, eventManager, eChannel, tbcPTP4l, tbcIface)
 	eChannel <- tbcEvent(tbcPTP4l, event.PTP4l, &event.StateData{
 		State: event.PTP_LOCKED, ClockID: testClockID,
 	})
@@ -930,7 +949,7 @@ func TestMultiClockIPCIsolation(t *testing.T) {
 
 	drainIPCMessages(socketCh, 200*time.Millisecond)
 
-	eChannel <- tbcEvent(tbcPTP4l, event.PTP4l, &event.OffsetData{State: event.PTP_FREERUN, Offset: 10, SourceLost: true})
+	eChannel <- tbcEvent(tbcPTP4l, event.PTP4l, &event.PTPSourceObservation{Generation: generation, SourceLost: true})
 
 	msgs = drainIPCMessages(socketCh, 2*time.Second)
 
@@ -1079,6 +1098,7 @@ func TestOverallClockStateIntegration(t *testing.T) {
 			time.Sleep(50 * time.Millisecond)
 		}
 
+		qualifyTBCInput(t, eventManager, eChannel, cfgPTP4l, "ens1f0")
 		eChannel <- bcEvent(cfgPTP4l, event.PTP4l, &event.StateData{})
 		time.Sleep(100 * time.Millisecond)
 
@@ -1348,11 +1368,36 @@ func TestSyncEIPCIntegration(t *testing.T) {
 	assert.True(t, foundSyncEFreerun, "expected synce_state EEC_FREERUN on socket")
 }
 
-func TestApplyingSkipsTBCEvents(t *testing.T) {
+// TestProfileGeneration preserves standalone and retired producer behavior.
+func TestProfileGeneration(t *testing.T) {
+	var standalone *event.ProfileGeneration
+	require.Zero(t, standalone.ID())
+	require.True(t, standalone.Accepts(0))
+	require.False(t, standalone.Accepts(1))
+	require.Zero(t, standalone.Stamp(event.Event{}).ProfileGenerationID)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	generation := &event.ProfileGeneration{GenerationID: 2, Context: ctx}
+	require.Equal(t, uint64(2), generation.ID())
+	require.True(t, generation.Accepts(2))
+	require.False(t, generation.Accepts(1))
+	events := make(chan event.Event, 1)
+	generation.Send(events, event.Event{})
+	require.Equal(t, uint64(2), (<-events).ProfileGenerationID)
+	cancel()
+	require.False(t, generation.Accepts(2))
+	generation.Send(events, event.Event{})
+	require.Empty(t, events)
+}
+
+func TestApplyingAcceptsCurrentDPLLEvidence(t *testing.T) {
 	const cfg = "ptp4l.0.config"
 
 	eChannel := make(chan event.Event, 10)
 	em := clockmgr.Init("node", eChannel, nil, nil, nil, nil)
+	generation := &event.ProfileGeneration{GenerationID: 2, Context: context.Background()}
+	em.SetProfileGeneration(generation)
 
 	pmcMock := &pmc.MockClient{}
 	tbcClk, err := clock.NewTBC(testBCCfgPTP4l, leap.GetUtcOffset, pmcMock, "ptp4.1.config")
@@ -1363,12 +1408,8 @@ func TestApplyingSkipsTBCEvents(t *testing.T) {
 	clk := em.GetClock(cfg)
 	require.NotNil(t, clk)
 
-	// Set applying BEFORE starting ProcessEvents
 	em.SetApplying(true)
-	startEventProcessor(t, em)
-
-	// Send a DPLL event that would normally be processed
-	eChannel <- event.Event{
+	dpll := event.Event{
 		Source: event.DPLL, IFace: "ens1f0", CfgName: cfg, ClockType: event.TBC,
 		Time: time.Now().UnixMilli(), WriteToLog: true,
 		Data: &event.DPLLData{
@@ -1377,29 +1418,8 @@ func TestApplyingSkipsTBCEvents(t *testing.T) {
 			LeadingSource: true,
 		},
 	}
-	time.Sleep(200 * time.Millisecond)
-
-	// Clock class should remain 0 (uninitialized) — event was skipped
-	assert.Equal(t, fbprotocol.ClockClass(0), clk.ClockClass(),
-		"TBC events must be skipped while applying")
-
-	// Clear applying and send the same event — now it should be processed
-	em.SetApplying(false)
-	eChannel <- event.Event{
-		Source: event.DPLL, IFace: "ens1f0", CfgName: cfg, ClockType: event.TBC,
-		Time: time.Now().UnixMilli(), WriteToLog: true,
-		Data: &event.DPLLData{
-			State:         event.PTP_LOCKED,
-			Offset:        utils.ToPtr[int64](5),
-			LeadingSource: true,
-		},
-	}
-	time.Sleep(200 * time.Millisecond)
-
-	// Now the clock should have processed the event (clock class may still be uninitialized
-	// but the internal data should have been populated)
-	clkInternal := em.GetClock(cfg)
-	assert.NotNil(t, clkInternal, "clock should still be registered")
-
-	time.Sleep(50 * time.Millisecond)
+	em.ProcessEvent(generation.Stamp(dpll))
+	require.NotEmpty(t, clk.GetData(event.DPLL).Details)
+	em.ProcessEvent(event.Event{ProfileGenerationID: 1, Source: event.TS2PHC, CfgName: "ts2phc.0.config", Reset: true})
+	require.NotEmpty(t, clk.GetData(event.DPLL).Details, "a stale reset cannot erase new DPLL evidence")
 }

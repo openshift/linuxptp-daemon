@@ -25,7 +25,7 @@ type Cache struct {
 func NewCache(bufSize int) *Cache {
 	return &Cache{
 		store: make(map[cacheKey]Message),
-		outCh: make(chan Message, bufSize),
+		outCh: make(chan Message, max(1, bufSize)),
 	}
 }
 
@@ -63,8 +63,16 @@ func (c *Cache) Send(msg Message) bool {
 
 // Snapshot returns a copy of all cached messages.
 func (c *Cache) Snapshot() []Message {
+	return c.snapshot(false)
+}
+
+func (c *Cache) snapshot(drain bool) []Message {
+	// The link and state publishers share the cache and outbound queue.
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if drain {
+		c.drainLocked()
+	}
 	msgs := make([]Message, 0, len(c.store))
 	for _, msg := range c.store {
 		msgs = append(msgs, msg)
@@ -75,12 +83,21 @@ func (c *Cache) Snapshot() []Message {
 // Clear removes all cached messages and sends a cache_clear message to notify
 // the peer that all prior state is invalidated.
 func (c *Cache) Clear() {
+	// Retirement and publishers share the outbound queue; the clear must follow only in-flight sends.
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.store = make(map[cacheKey]Message)
-	c.mu.Unlock()
-	select {
-	case c.outCh <- Message{Version: Version, Type: TypeCacheClear}:
-	default:
+	c.drainLocked()
+	c.outCh <- Message{Version: Version, Type: TypeCacheClear}
+}
+
+func (c *Cache) drainLocked() {
+	for {
+		select {
+		case <-c.outCh:
+		default:
+			return
+		}
 	}
 }
 

@@ -51,6 +51,7 @@ func (m *MockCmd) Signal(_ os.Signal) error {
 	m.pw.Close()
 	select {
 	case <-m.waitCh:
+		return os.ErrProcessDone
 	default:
 		close(m.waitCh)
 	}

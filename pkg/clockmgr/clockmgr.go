@@ -32,6 +32,7 @@ const (
 
 // ClockManager ... event handler to process events
 type ClockManager struct {
+	clockLifecycleMu  sync.Mutex
 	clockManagementMu sync.Mutex
 	nodeName          string
 	events            chan event.Event
@@ -44,10 +45,8 @@ type ClockManager struct {
 	clocks            map[string]clock.Clock // cfgName → Clock
 	osClock           clock.OsClock
 	ipcCache          *ipc.Cache
-	// applyingProfiles is set while applyNodePTPProfiles is tearing down /
-	// restarting processes. When true, T-BC/T-TSC events are skipped so
-	// teardown races cannot emit spurious state transitions.
-	applyingProfiles atomic.Bool
+	profileGeneration *event.ProfileGeneration // guarded by clockManagementMu
+	applyingProfiles  atomic.Bool              // status publication only
 	// syncStatusCh is signalled (non-blocking) whenever a clock state transitions.
 	syncStatusCh chan struct{}
 	// statsUpdates holds the latest complete snapshot for ProcessManager. All
@@ -60,27 +59,63 @@ type ClockManager struct {
 // ConfigureSourceQualification sets policy for the active upstream PTP input of
 // cfg's ptp4l instance, not aggregate lock or the remote GM's time reference.
 // Configure before process startup; runtime observations use the event channel.
-func (m *ClockManager) ConfigureSourceQualification(cfg string, ports []string, policy utils.QualificationConfig) (uint64, error) {
+func (m *ClockManager) ConfigureSourceQualification(cfg string, ports []string, policy utils.QualificationConfig, apply func(bool) error) (uint64, error) {
+	// Process setup and the clock event loop share source qualification state.
 	m.clockManagementMu.Lock()
 	defer m.clockManagementMu.Unlock()
 	clk, ok := m.clocks[cfg].(*clock.TBC)
 	if !ok {
 		return 0, fmt.Errorf("source qualification requires a T-BC clock for %s", cfg)
 	}
-	generation, err := clk.ConfigureSourceQualification(ports, policy)
+	generation, err := clk.ConfigureSourceQualification(ports, policy, apply)
 	m.publishStats()
 	return generation, err
 }
 
-// SourceQualification snapshots the upstream identity/epoch for a new process
-// run. Startup conditions continue to consume the retained stats channel.
+// SourceQualification snapshots the upstream state and generation. Startup
+// conditions consume the retained stats channel instead.
 func (m *ClockManager) SourceQualification(cfg string) (event.SourceQualification, bool) {
+	// Process startup, action admission, and the clock loop share the generation.
 	m.clockManagementMu.Lock()
 	defer m.clockManagementMu.Unlock()
 	if clk, ok := m.clocks[cfg].(*clock.TBC); ok {
 		return clk.SourceQualification(cfg)
 	}
 	return event.SourceQualification{}, false
+}
+
+// EndSourceRun invalidates the old source before the process can restart.
+func (m *ClockManager) EndSourceRun(cfg string, generation uint64, profileGeneration *event.ProfileGeneration) {
+	// Removal and child exit must both finish hardware writes before pin reset.
+	m.clockLifecycleMu.Lock()
+	defer m.clockLifecycleMu.Unlock()
+	if finish := m.endSourceRun(cfg, generation, profileGeneration); finish != nil {
+		finish() // Blocking hardware must never hold clockManagementMu.
+	}
+}
+
+func (m *ClockManager) endSourceRun(cfg string, generation uint64, profileGeneration *event.ProfileGeneration) func() {
+	m.clockManagementMu.Lock()
+	defer m.clockManagementMu.Unlock()
+	if m.profileGeneration.ID() != profileGeneration.ID() {
+		return nil
+	}
+	clk, ok := m.clocks[cfg].(*clock.TBC)
+	if !ok || clk.ConfigName() != cfg {
+		return nil
+	}
+	if !profileGeneration.Active() {
+		return clk.DrainSourceActions
+	}
+	previous := clk.GetState()
+	iface, terminal := clk.EndSourceRun(generation)
+	if terminal == nil {
+		return clk.WaitSourceActions
+	}
+	ev := event.Event{Source: event.PTP4l, CfgName: cfg, IFace: iface, Data: &event.PTPSourceObservation{SourceLost: true}}
+	m.recordClockState(clk, cfg, ev, previous, clk.GetSyncState())
+	m.publishStats()
+	return terminal
 }
 
 type metricKey struct {
@@ -108,12 +143,23 @@ func (m *ClockManager) SetHAMetric(g *prometheus.GaugeVec) {
 	m.haMetric = g
 }
 
-// SetApplying marks whether a PTP profile apply is in progress.
+// SetApplying tells the daemon to report not ready and skip routine sync status
+// writes while profiles are being applied. The active generation still needs
+// startup samples for source qualification; the generation check rejects stale events.
 func (m *ClockManager) SetApplying(v bool) {
 	m.applyingProfiles.Store(v)
 }
 
-// IsApplying reports whether a PTP profile apply is in progress.
+// SetProfileGeneration binds the registered graph and new clock callbacks to a generation.
+func (m *ClockManager) SetProfileGeneration(generation *event.ProfileGeneration) {
+	// Clock registration and the event loop share the generation identity.
+	m.clockManagementMu.Lock()
+	defer m.clockManagementMu.Unlock()
+	m.profileGeneration = generation
+	m.publishStats()
+}
+
+// IsApplying reports whether PTP profiles are being applied.
 func (m *ClockManager) IsApplying() bool {
 	return m.applyingProfiles.Load()
 }
@@ -164,11 +210,11 @@ func (m *ClockManager) publishStats() {
 	}
 }
 
-// Init ... initialize event manager
-func Init(nodeName string, processChannel chan event.Event, offsetMetric *prometheus.GaugeVec, clockMetric *prometheus.GaugeVec, clockClassMetric *prometheus.GaugeVec, ipcCache *ipc.Cache) *ClockManager {
+// Init creates a clock manager.
+func Init(nodeName string, events chan event.Event, offsetMetric *prometheus.GaugeVec, clockMetric *prometheus.GaugeVec, clockClassMetric *prometheus.GaugeVec, ipcCache *ipc.Cache) *ClockManager {
 	m := &ClockManager{
 		nodeName:         nodeName,
-		events:           processChannel,
+		events:           events,
 		metricCache:      map[metricKey]metricEntry{},
 		registeredGauges: map[string]*prometheus.GaugeVec{},
 		clockMetric:      clockMetric,
@@ -192,13 +238,17 @@ func (m *ClockManager) ConfigureOSClockFilter(cfg clock.OSClockFilterConfig) {
 	m.osClock.ConfigureFilter(cfg)
 }
 
-// AddClock takes ownership of a given Clock
-// pmcClient may be nil for clock types that do not use PMC (e.g. BC, OC).
+// AddClock takes ownership of a given Clock.
 func (m *ClockManager) AddClock(clk clock.Clock) error {
+	// Serialize registration with removal, which joins PMC work outside the state lock.
+	m.clockLifecycleMu.Lock()
+	defer m.clockLifecycleMu.Unlock()
 	clk.SetIPC(m.sendIPC)
-	clk.SetEventLoopbackFunc(m.sendEvent)
+	// Clock replacement and the event loop share the registered clock map.
 	m.clockManagementMu.Lock()
 	defer m.clockManagementMu.Unlock()
+	generation := m.profileGeneration
+	clk.SetEventLoopbackFunc(func(ev event.Event) { generation.Send(m.events, ev) })
 	clk.SetOsClock(&m.osClock)
 	// Register the clock under every config name its events may arrive under. For a
 	// ptp4l-based clock this includes the ts2phc alias; for a composite HA clock it
@@ -217,19 +267,20 @@ func (m *ClockManager) AddClock(clk clock.Clock) error {
 // snapshotStats builds a detached snapshot while clockManagementMu is held.
 func (m *ClockManager) snapshotStats(requests []process.StatsRequest) process.EventStats {
 	stats := process.EventStats{
-		Windows:         make(map[string]map[event.EventSource]utils.ROWindow),
-		States:          make(map[string]map[event.EventSource]event.PTPState),
-		ClockStates:     make(map[string]event.PTPState),
-		OSClockState:    m.osClock.State,
-		OSClockE3State:  m.osClock.E3State,
-		SourceQualified: make(map[string]bool),
+		ProfileGenerationID: m.profileGeneration.ID(),
+		Windows:             make(map[string]map[event.EventSource]utils.ROWindow),
+		States:              make(map[string]map[event.EventSource]event.PTPState),
+		ClockStates:         make(map[string]event.PTPState),
+		OSClockState:        m.osClock.State,
+		OSClockE3State:      m.osClock.E3State,
+		SourceQualified:     make(map[string]bool),
 	}
 	for _, req := range requests {
 		var data []*event.Data
 		if clk := m.GetClock(req.ClockID); clk != nil {
 			if tbc, ok := clk.(*clock.TBC); ok {
 				if result, exists := tbc.SourceQualification(req.ClockID); exists && (req.Source == "" || req.Source == result.SourceType) {
-					stats.SourceQualified[req.ClockID] = result.Qualified && !m.IsApplying()
+					stats.SourceQualified[req.ClockID] = result.Qualified
 				}
 			}
 			// HA member config names resolve to the HA composite in m.clocks.
@@ -265,7 +316,17 @@ func (m *ClockManager) snapshotStats(requests []process.StatsRequest) process.Ev
 
 // RemoveAllClocks tears down all registered clocks and cleans up associated state.
 func (m *ClockManager) RemoveAllClocks() {
+	// Prevent registration until detached clock work has finished.
+	m.clockLifecycleMu.Lock()
+	defer m.clockLifecycleMu.Unlock()
+	// Clock removal and the event loop share the registered clock map.
 	m.clockManagementMu.Lock()
+	var oldClocks []*clock.TBC
+	for _, clk := range m.clocks {
+		if tbc, ok := clk.(*clock.TBC); ok {
+			oldClocks = append(oldClocks, tbc)
+		}
+	}
 	m.osClock.Reset()
 
 	for cfgName := range m.clocks {
@@ -273,8 +334,15 @@ func (m *ClockManager) RemoveAllClocks() {
 	}
 	m.clocks = map[string]clock.Clock{}
 	m.osClockConfigs = make(map[string]struct{})
+	if m.ipcCache != nil {
+		m.ipcCache.Clear()
+	}
 	m.publishStats()
 	m.clockManagementMu.Unlock()
+	for _, tbc := range oldClocks {
+		tbc.DrainSourceActions()
+		tbc.WaitPMC()
+	}
 
 	debug.ClearState()
 }
@@ -289,15 +357,6 @@ func (m *ClockManager) sendIPC(msg ipc.Message) {
 	if m.ipcCache != nil {
 		m.ipcCache.Send(msg)
 	}
-}
-
-// sendEvent posts an event back onto the processing channel so it is handled by
-// the serialized ProcessEvents loop. It is used by clocks to feed asynchronous
-// PMC results (e.g. the T-BC downstream announce) back to their state machines
-// without mutating clock state off-loop. Callers must invoke it from a
-// goroutine, never from the loop itself, to avoid blocking on a full channel.
-func (m *ClockManager) sendEvent(ev event.Event) {
-	m.events <- ev
 }
 
 // GetUtcOffset returns the current UTC offset.
@@ -387,20 +446,14 @@ func (m *ClockManager) ProcessEvents(ctx context.Context) {
 // ProcessEvents channel; the resulting snapshot is pushed to ProcessManager.
 // All clock mutation is serialized by clockManagementMu.
 func (m *ClockManager) ProcessEvent(ev event.Event) {
+	// Event processing and profile/clock changes share clock state.
 	m.clockManagementMu.Lock()
 	defer m.clockManagementMu.Unlock()
+	if !m.profileGeneration.Accepts(ev.ProfileGenerationID) {
+		return
+	}
 	if observation, ok := ev.Data.(*event.PTPSourceObservation); ok {
-		result := event.SourceQualification{}
-		if clk, exists := m.clocks[ev.CfgName].(*clock.TBC); exists && !m.IsApplying() {
-			result = clk.ObserveSource(ev, observation)
-		}
-		m.publishStats()
-		// Rejected observations also get a reply; a removed/replaced clock must
-		// not strand its old scanner. Never wait for hardware or a receiver.
-		select {
-		case observation.Reply <- result:
-		default:
-		}
+		m.processSourceObservationLocked(ev, observation)
 		return
 	}
 	if ev.Reset {
@@ -419,7 +472,7 @@ func (m *ClockManager) ProcessEvent(ev event.Event) {
 	// TODO: Move to better identifiers? Having to do this translation here is odd
 	lookupName := ev.CfgName
 	if ev.Source == event.SYNCE {
-		lookupName = strings.Replace(ev.CfgName, "synce4l", "ptp4l", 1)
+		lookupName = strings.Replace(ev.CfgName, "synce4l", event.Ptp4lProcessName, 1)
 	}
 
 	clk := m.GetClock(lookupName)
@@ -428,8 +481,12 @@ func (m *ClockManager) ProcessEvent(ev event.Event) {
 		return
 	}
 
-	if clk.ClockType() == event.TBC && m.IsApplying() {
-		return
+	if tbc, ok := clk.(*clock.TBC); ok && ev.Source == event.PTP4l {
+		if _, isOffset := ev.Data.(*event.OffsetData); isOffset {
+			if source, exists := tbc.SourceQualification(ev.CfgName); exists && source.IFace != "" {
+				ev.IFace = source.IFace
+			}
+		}
 	}
 
 	if ev.WriteToLog {
@@ -439,6 +496,35 @@ func (m *ClockManager) ProcessEvent(ev event.Event) {
 	}
 	prevState := clk.GetState()
 	clockState := clk.AddEvent(ev)
+	m.recordClockState(clk, lookupName, ev, prevState, clockState)
+	m.publishStats()
+}
+
+// processSourceObservationLocked evaluates observations with the manager lock held.
+func (m *ClockManager) processSourceObservationLocked(ev event.Event, observation *event.PTPSourceObservation) {
+	clk, ok := m.clocks[ev.CfgName].(*clock.TBC)
+	if !ok || ev.Source != event.PTP4l {
+		m.publishStats()
+		return
+	}
+	source, exists := clk.SourceQualification(ev.CfgName)
+	if !exists || source.Generation != observation.Generation {
+		m.publishStats()
+		return
+	}
+	previous := clk.GetState()
+	result := clk.ObserveSource(ev, observation)
+	if result.SourceType != "" {
+		if result.IFace != source.IFace {
+			m.deleteProcessClockStateMetric(ev.CfgName, ev.Source, source.IFace)
+		}
+		ev.IFace = result.IFace
+		m.recordClockState(clk, ev.CfgName, ev, previous, clk.GetSyncState())
+	}
+	m.publishStats()
+}
+
+func (m *ClockManager) recordClockState(clk clock.Clock, cfgName string, ev event.Event, prevState event.PTPState, clockState clock.SyncState) {
 	m.updateProcessClockStateMetrics(clk, ev)
 	if prevState != event.PTP_NOTSET && prevState != clockState.State {
 		m.signalSyncStatus()
@@ -456,15 +542,14 @@ func (m *ClockManager) ProcessEvent(ev event.Event) {
 	}
 	// Use the clock class from the event's returned state, not clk.ClockClass().
 	// For a composite HA clock, clk.ClockClass() is the active member's class,
-	// but the metric is keyed per member config (lookupName), so each member
+	// but the metric is keyed per member config (cfgName), so each member
 	// must report its own class. For GM/TBC/BC the returned state carries the
 	// same class clk.ClockClass() would, so this is equivalent for them.
-	m.updateClockClassMetrics(lookupName, clockState.ClockClass)
+	m.updateClockClassMetrics(cfgName, clockState.ClockClass)
 	m.updateHAProfileMetrics(clockState.HAProfileStatus)
 	m.updateMetrics(ev)
 	// A clock (E1) transition may move the derived E3 os_clock_state.
 	m.emitOSClockState()
-	m.publishStats()
 }
 
 // clockStateMetricProcess selects the process label for a clock-state metric.
@@ -514,6 +599,15 @@ func (m *ClockManager) updateProcessClockStateMetrics(clk clock.Clock, ev event.
 	}
 	var state event.PTPState
 	switch payload := ev.Data.(type) {
+	case *event.PTPSourceObservation:
+		if tbc, ok := clk.(*clock.TBC); ok {
+			if source, exists := tbc.SourceQualification(ev.CfgName); exists {
+				state = event.PTP_FREERUN
+				if source.Qualified {
+					state = event.PTP_LOCKED
+				}
+			}
+		}
 	case *event.SyncEData:
 		state = payload.State
 	case *event.GNSSData, *event.DPLLData:
@@ -540,6 +634,17 @@ func (m *ClockManager) updateProcessClockStateMetrics(clk clock.Clock, ev event.
 	m.metricCache[key] = metricEntry{gauge: m.clockMetric, labels: prometheus.Labels{
 		processLabel: process, nodeLabel: m.nodeName, ifaceLabel: iface,
 	}}
+}
+
+// deleteProcessClockStateMetric retires a source's previous interface label.
+func (m *ClockManager) deleteProcessClockStateMetric(cfgName string, source event.EventSource, iface string) {
+	key := metricKey{cfgName: cfgName, process: string(source), iface: alias.GetAlias(iface), dataType: "clock_state"}
+	if entry, exists := m.metricCache[key]; exists {
+		if entry.gauge != nil {
+			entry.gauge.Delete(entry.labels)
+		}
+		delete(m.metricCache, key)
+	}
 }
 
 // updateClockStateMetrics should be used to update metrics when a clock changes state
@@ -636,9 +741,9 @@ func (m *ClockManager) updateClockClassMetrics(cfgName string, clockClass fbprot
 	if clockClass == protocol.ClockClassUninitialized {
 		return
 	}
-	profile := strings.Replace(cfgName, "ts2phc", "ptp4l", 1)
+	profile := strings.Replace(cfgName, "ts2phc", event.Ptp4lProcessName, 1)
 	m.clockClassMetric.With(prometheus.Labels{
-		processLabel: "ptp4l", nodeLabel: m.nodeName, configLabel: profile}).Set(float64(clockClass))
+		processLabel: event.Ptp4lProcessName, nodeLabel: m.nodeName, configLabel: profile}).Set(float64(clockClass))
 }
 
 // convertToFloat converts an event field to float64.

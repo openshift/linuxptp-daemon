@@ -125,7 +125,11 @@ func (l *Link) serve(ctx context.Context, conn net.Conn, statusCh <-chan Message
 			}
 		// new cache entry needs to be pushed out
 		case msg := <-l.cache.Out():
-			if err := l.transmit(conn, msg); err != nil {
+			if msg.Type == TypeCacheClear {
+				if err := l.writeSnapshot(conn); err != nil {
+					return
+				}
+			} else if err := l.transmit(conn, msg); err != nil {
 				return
 			}
 		}
@@ -134,9 +138,10 @@ func (l *Link) serve(ctx context.Context, conn net.Conn, statusCh <-chan Message
 
 // writeSnapshot will generate individual messages based on every entry in the cache, and send them to the socket.
 func (l *Link) writeSnapshot(conn net.Conn) error {
-	msgs := l.cache.Snapshot()
-	if len(msgs) == 0 {
-		return nil
+	msgs := l.cache.snapshot(true)
+	// A reconnecting peer may have missed the retirement marker.
+	if err := l.transmit(conn, Message{Version: Version, Type: TypeCacheClear}); err != nil {
+		return err
 	}
 	for _, msg := range msgs {
 		if err := l.transmit(conn, msg); err != nil {
