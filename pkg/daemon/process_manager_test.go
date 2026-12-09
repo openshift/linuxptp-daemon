@@ -596,11 +596,11 @@ func TestProcessStatusEventsUpdateMetrics(t *testing.T) {
 
 	ct.SendProcessStatus(event.PHC2SYS, configName, PtpProcessUp)
 	require.Eventually(t, func() bool { return testutil.ToFloat64(status) == 1 }, time.Second, time.Millisecond)
-	assert.Equal(t, float64(1), testutil.ToFloat64(restarts))
+	assert.Zero(t, testutil.ToFloat64(restarts))
 
 	ct.SendProcessStatus(event.PHC2SYS, configName, PtpProcessDown)
 	require.Eventually(t, func() bool { return testutil.ToFloat64(status) == 0 }, time.Second, time.Millisecond)
-	assert.Equal(t, float64(1), testutil.ToFloat64(restarts))
+	assert.Zero(t, testutil.ToFloat64(restarts))
 }
 
 func TestForwardEvents_ProcessStatusDownStoppedNoRestart(t *testing.T) {

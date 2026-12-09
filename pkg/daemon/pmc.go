@@ -21,6 +21,7 @@ const (
 	// defaultMonitorWaitInterval bounds how long the monitor loop will block waiting for a NOTIFY_PARENT_DATA_SET push
 	// before it re-polls the parent data set on its own.
 	defaultMonitorWaitInterval = 30 * time.Second
+	monitorSubscribeTimeout    = 5 * time.Second
 )
 
 // NewPMCProcess creates a new PMC process instance for monitoring PTP events.
@@ -66,6 +67,7 @@ type PMCProcess struct {
 
 	getMonitorFn func(string) (*expect.GExpect, <-chan error, error)
 	processState process.State
+	hasRun       bool // reached Running since the last intentional start
 	conditions   map[process.Action]process.Condition
 	wg           sync.WaitGroup
 }
@@ -105,12 +107,6 @@ func (pmc *PMCProcess) ClockType() event.ClockType {
 	return pmc.clockType
 }
 
-func (pmc *PMCProcess) setProcessState(s process.State) {
-	pmc.lock.Lock()
-	pmc.processState = s
-	pmc.lock.Unlock()
-}
-
 // MarkDead records a failed start without overriding a running or stopping process.
 func (pmc *PMCProcess) MarkDead() {
 	process.MarkDead(&pmc.lock, &pmc.processState)
@@ -126,6 +122,10 @@ func (pmc *PMCProcess) Stopped() bool {
 func (pmc *PMCProcess) Stop() error {
 	pmc.lock.Lock()
 	st := pmc.processState
+	// A dead process is intentionally stopped; the next start is not a recovery.
+	if st == process.Dead {
+		pmc.processState = process.Stopped
+	}
 	if st == process.Created || st == process.Stopping || st == process.Stopped || st == process.Dead {
 		pmc.lock.Unlock()
 		return nil
@@ -145,27 +145,6 @@ func (pmc *PMCProcess) ProcessStatus(status int64) {
 	processStatus(event.PMCProcessName, pmc.messageTag, status)
 }
 
-func btof(b bool) string {
-	if b {
-		return "on"
-	}
-	return "off"
-}
-
-func (pmc *PMCProcess) getMonitorSubcribeCommand() string {
-	return fmt.Sprintf(
-		"SET SUBSCRIBE_EVENTS_NP duration -1 "+
-			"NOTIFY_PORT_STATE %s "+
-			"NOTIFY_TIME_SYNC %s "+
-			"NOTIFY_PARENT_DATA_SET %s "+
-			"NOTIFY_CMLDS %s",
-		btof(pmc.monitorPortState),
-		btof(pmc.monitorTimeSync),
-		btof(pmc.monitorParentData),
-		btof(pmc.monitorCMLDS),
-	)
-}
-
 // Start starts the PMC monitoring process.
 func (pmc *PMCProcess) Start(_ context.Context) error {
 	pmc.lock.Lock()
@@ -177,6 +156,8 @@ func (pmc *PMCProcess) Start(_ context.Context) error {
 	case process.Stopping:
 		pmc.lock.Unlock()
 		return fmt.Errorf("%s is stopping", pmc.Name())
+	case process.Stopped:
+		pmc.hasRun = false
 	}
 	pmc.stopCh = make(chan struct{})
 	pmc.processState = process.Starting
@@ -191,24 +172,20 @@ func (pmc *PMCProcess) run() {
 	go func() {
 		defer pmc.wg.Done()
 		defer func() {
-			if pmc.State() == process.Stopping {
-				pmc.setProcessState(process.Stopped)
+			// Decide the terminal state under one lock hold so Stop cannot interleave.
+			pmc.lock.Lock()
+			if pmc.processState == process.Stopping {
+				pmc.processState = process.Stopped
 			} else {
-				pmc.setProcessState(process.Dead)
+				pmc.processState = process.Dead
 			}
+			pmc.lock.Unlock()
 			pmc.ProcessStatus(PtpProcessDown)
 			sendProcessStatusEvent(pmc.profileGeneration, pmc.eventCh, event.PMC, pmc.configFileName, pmc.clockType, "", PtpProcessDown)
 		}()
-		// Startup and Stop share the monitor state.
-		pmc.lock.Lock()
-		if pmc.processState == process.Stopping || !pmc.profileGeneration.Active() {
-			pmc.lock.Unlock()
+		if pmc.State() != process.Starting || !pmc.profileGeneration.Active() {
 			return
 		}
-		pmc.processState = process.Running
-		pmc.lock.Unlock()
-		pmc.ProcessStatus(PtpProcessUp)
-		sendProcessStatusEvent(pmc.profileGeneration, pmc.eventCh, event.PMC, pmc.configFileName, pmc.clockType, "", PtpProcessUp)
 		_ = pmc.Monitor()
 	}()
 }
@@ -260,16 +237,47 @@ func (pmc *PMCProcess) monitor() error {
 	doneCh := make(chan struct{})
 	workerCh := make(chan workerSignal, 5)
 	var workers sync.WaitGroup
-	workers.Go(func() { pmc.expectWorker(exp, pmc.parentDSCh, workerCh, doneCh, &workers) })
 	defer func() {
 		close(doneCh)
 		utils.CloseExpect(exp, r)
 		workers.Wait()
 	}()
 
-	subscribeCmd := pmc.getMonitorSubcribeCommand()
-	glog.Infof("Sending '%s' to pmc", subscribeCmd)
-	exp.Send(subscribeCmd + "\n")
+	subscription := protocol.SubscribedEvents{
+		Duration:            -1,
+		NotifyPortState:     pmc.monitorPortState,
+		NotifyTimeSync:      pmc.monitorTimeSync,
+		NotifyParentDataSet: pmc.monitorParentData,
+		NotifyCmlds:         pmc.monitorCMLDS,
+	}
+	subscribed := make(chan error, 1)
+	workers.Go(func() { subscribed <- pmcPkg.SetSubscribedEvents(exp, subscription) })
+	select {
+	case err = <-subscribed:
+		if err != nil {
+			return fmt.Errorf("subscribing to PMC events: %w", err)
+		}
+	case <-pmc.stopCh:
+		return nil
+	case <-r:
+		return fmt.Errorf("PMC exited before confirming its subscription")
+	case <-time.After(monitorSubscribeTimeout):
+		return fmt.Errorf("timed out confirming PMC subscription")
+	}
+	pmc.lock.Lock()
+	if pmc.processState == process.Stopping || !pmc.profileGeneration.Active() {
+		pmc.lock.Unlock()
+		return nil
+	}
+	pmc.processState = process.Running
+	if pmc.hasRun {
+		processRestartCounter(pmc.Name(), pmc.ConfigName()).Inc()
+	}
+	pmc.hasRun = true
+	pmc.lock.Unlock()
+	pmc.ProcessStatus(PtpProcessUp)
+	sendProcessStatusEvent(pmc.profileGeneration, pmc.eventCh, event.PMC, pmc.configFileName, pmc.clockType, "", PtpProcessUp)
+	workers.Go(func() { pmc.expectWorker(exp, pmc.parentDSCh, workerCh, doneCh, &workers) })
 
 	for {
 		select {

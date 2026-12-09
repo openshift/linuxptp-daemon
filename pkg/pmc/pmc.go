@@ -33,7 +33,8 @@ var (
 	externalGMPropertiesNPRegExp = regexp.MustCompile((&protocol.ExternalGrandmasterProperties{}).RegEx())
 	timePropertiesDSRegExp       = regexp.MustCompile((&protocol.TimePropertiesDS{}).RegEx())
 	currentDSRegExp              = regexp.MustCompile((&protocol.CurrentDS{}).RegEx())
-	subscribedEventsRegExp       = regexp.MustCompile((&protocol.SubscribedEvents{}).RegEx())
+	subscribedEventsRegExp       = regexp.MustCompile(`(?m)^.* seq \d+ RESPONSE MANAGEMENT SUBSCRIBE_EVENTS_NP[ \t]*\r?\n` +
+		(&protocol.SubscribedEvents{}).RegEx() + `[ \t]*\r?\n`)
 )
 
 // RunPMCExp ... go expect to run PMC util cmd
@@ -444,16 +445,25 @@ func getCurrentDS(exp *expect.GExpect) (*protocol.CurrentDS, error) {
 	return protocol.ProcessMessage[protocol.CurrentDS](matches)
 }
 
-func getSubcribeEvents(exp *expect.GExpect) (*protocol.SubscribedEvents, error) {
-	err := exp.Send("GET SUBSCRIBE_EVENTS_NP\n")
-	if err != nil {
-		return nil, err
-	}
+func expectSubscribedEvents(exp *expect.GExpect) error {
 	_, matches, err := exp.Expect(subscribedEventsRegExp, pollTimeout)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	return protocol.ProcessMessage[protocol.SubscribedEvents](matches)
+	_, err = protocol.ProcessMessage[protocol.SubscribedEvents](matches)
+	return err
+}
+
+// SetSubscribedEvents sends the subscription and waits for ptp4l's reply.
+// Like the initial GET, any well-formed SUBSCRIBE_EVENTS_NP reply confirms
+// the session processed the command; the applied values are not re-verified.
+func SetSubscribedEvents(exp *expect.GExpect, requested protocol.SubscribedEvents) error {
+	command := "SET SUBSCRIBE_EVENTS_NP " + strings.Join(strings.Fields(requested.String()), " ")
+	glog.Infof("Sending '%s' to pmc", command)
+	if err := exp.Send(command + "\n"); err != nil {
+		return err
+	}
+	return expectSubscribedEvents(exp)
 }
 
 // GetPMCMontior spawns and initializes a PMC monitoring process.
@@ -489,7 +499,10 @@ func GetPMCMontior(configFileName string, stop <-chan struct{}) (*expect.GExpect
 		case <-r:
 			return exp, r, fmt.Errorf("pmc need to be restarted")
 		default:
-			if _, subscribeErr := getSubcribeEvents(exp); subscribeErr != nil {
+			if sendErr := exp.Send("GET SUBSCRIBE_EVENTS_NP\n"); sendErr != nil {
+				continue
+			}
+			if subscribeErr := expectSubscribedEvents(exp); subscribeErr != nil {
 				continue
 			}
 			return exp, r, nil

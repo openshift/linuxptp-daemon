@@ -137,15 +137,17 @@ func TestDpllStartGates(t *testing.T) {
 
 func TestDpllStartStopRestart(t *testing.T) {
 	ch := make(chan event.Event, 8)
+	restarts := 0
 	d := NewDpll(1, 10, 2, 5, "ens01", []event.EventSource{event.GNSS}, MOCK, map[string]map[string]string{}, 0, 0, 0, config.ProcessConfig{
 		ClockType:    event.GM,
 		ConfigName:   "test",
 		EventChannel: ch,
-	}, &ptpv1.PtpProfile{})
+	}, &ptpv1.PtpProfile{}, WithRestartCallback(func() { restarts++ }))
 
 	require.NoError(t, d.Start(context.Background()))
 	waitDpllState(t, d, process.Running)
 	waitDpllStatus(t, ch, 1)
+	require.Zero(t, restarts)
 
 	firstStopCh := d.stopCh
 	require.NoError(t, d.Stop())
@@ -158,6 +160,7 @@ func TestDpllStartStopRestart(t *testing.T) {
 	require.NoError(t, d.Start(context.Background()))
 	waitDpllState(t, d, process.Running)
 	waitDpllStatus(t, ch, 1)
+	require.Zero(t, restarts, "an intentional stop/start is not a crash recovery")
 	assert.NotEqual(t, firstStopCh, d.stopCh)
 	select {
 	case <-d.stopCh:
@@ -167,6 +170,48 @@ func TestDpllStartStopRestart(t *testing.T) {
 
 	require.NoError(t, d.Stop())
 	waitDpllState(t, d, process.Stopped)
+}
+
+func TestDpllCountsOnlySuccessfulMonitorRecovery(t *testing.T) {
+	ch := make(chan event.Event, 8)
+	restarts := 0
+	d := NewDpll(1, 10, 2, 5, "ens01", []event.EventSource{event.GNSS}, MOCK, nil, 0, 0, 0,
+		config.ProcessConfig{ClockType: event.GM, ConfigName: "test", EventChannel: ch},
+		&ptpv1.PtpProfile{}, WithRestartCallback(func() { restarts++ }))
+	t.Cleanup(func() { _ = d.Stop() })
+
+	d.apiType = NONE
+	require.NoError(t, d.Start(t.Context()))
+	waitDpllStatus(t, ch, 0)
+	assert.Zero(t, restarts)
+	assert.Equal(t, process.Dead, d.State())
+	d.Wait()
+
+	d.apiType = MOCK
+	require.NoError(t, d.Start(t.Context()))
+	waitDpllStatus(t, ch, 1)
+	assert.Zero(t, restarts, "the first successful subscription does not count")
+
+	close(d.stopCh) // The mock monitor exits without a request from Stop.
+	d.Wait()
+	waitDpllStatus(t, ch, 0)
+	require.Equal(t, process.Dead, d.State())
+	require.NoError(t, d.Start(t.Context()))
+	waitDpllStatus(t, ch, 1)
+	assert.Equal(t, 1, restarts)
+
+	d.monitorStarted()
+	assert.Equal(t, 1, restarts, "redial in the same monitor run does not count")
+	assert.Empty(t, ch)
+
+	close(d.stopCh) // The mock monitor exits without a request from Stop.
+	d.Wait()
+	waitDpllStatus(t, ch, 0)
+	require.Equal(t, process.Dead, d.State())
+	require.NoError(t, d.Stop())
+	require.NoError(t, d.Start(t.Context()))
+	waitDpllStatus(t, ch, 1)
+	assert.Equal(t, 1, restarts, "stop after a crash makes the next start intentional")
 }
 
 func TestDpllStopCreatedNoop(t *testing.T) {
