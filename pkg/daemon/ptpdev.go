@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/golang/glog"
@@ -126,7 +127,7 @@ func GetDevStatusUpdate(nodePTPDev *ptpv1.NodePtpDevice) (*ptpv1.NodePtpDevice, 
 	return nodePTPDev, nil
 }
 
-func runDeviceStatusUpdate(ptpClient *ptpclient.Clientset, nodeName string, hwconfigs *[]ptpv1.HwConfig) {
+func runDeviceStatusUpdate(ctx context.Context, ptpClient *ptpclient.Clientset, nodeName string, hwconfigs *[]ptpv1.HwConfig) {
 	// Discover PTP capable devices
 	// Don't return in case of discover failure
 	ptpDevs, err := ptpnetwork.DiscoverPTPDevices()
@@ -137,9 +138,10 @@ func runDeviceStatusUpdate(ptpClient *ptpclient.Clientset, nodeName string, hwco
 
 	// Assume NodePtpDevice CR for this particular node
 	// is already created manually or by PTP-Operator.
-	ptpDev, err := ptpClient.PtpV1().NodePtpDevices(PtpNamespace).Get(context.TODO(), nodeName, metav1.GetOptions{})
+	ptpDev, err := ptpClient.PtpV1().NodePtpDevices(PtpNamespace).Get(ctx, nodeName, metav1.GetOptions{})
 	if err != nil {
 		glog.Errorf("failed to get NodePtpDevice CR for node %s: %v", nodeName, err)
+		return
 	}
 
 	// Render status of NodePtpDevice CR by inspecting PTP capability of node network devices
@@ -155,15 +157,26 @@ func runDeviceStatusUpdate(ptpClient *ptpclient.Clientset, nodeName string, hwco
 	}
 
 	// Update NodePtpDevice CR
-	_, err = ptpClient.PtpV1().NodePtpDevices(PtpNamespace).UpdateStatus(context.TODO(), ptpDev, metav1.UpdateOptions{})
+	_, err = ptpClient.PtpV1().NodePtpDevices(PtpNamespace).UpdateStatus(ctx, ptpDev, metav1.UpdateOptions{})
 	if err != nil {
 		glog.Errorf("failed to update Node PTP device CR: %v", err)
 	}
 }
 
-func RunDeviceStatusUpdate(ptpClient *ptpclient.Clientset, nodeName string, hwconfigs *[]ptpv1.HwConfig) {
-	glog.Info("run device status update function")
-	runDeviceStatusUpdate(ptpClient, nodeName, hwconfigs)
+// RefreshDeviceStatus publishes a snapshot owned by the current profile generation.
+func (dn *Daemon) RefreshDeviceStatus(nodeName string) {
+	dn.readyTracker.mutex.Lock()
+	pm := dn.readyTracker.processManager
+	dn.readyTracker.mutex.Unlock()
+	if pm == nil || pm.ctx.Err() != nil || !dn.refreshNodePtpDevice.Swap(false) {
+		return
+	}
+	pm.startWork(func() {
+		dn.hwconfigsMu.Lock()
+		hw := slices.Clone(*dn.hwconfigs)
+		dn.hwconfigsMu.Unlock()
+		runDeviceStatusUpdate(pm.ctx, dn.ptpClient, nodeName, &hw)
+	})
 }
 
 // return true if the network device exposes a PTP clock device

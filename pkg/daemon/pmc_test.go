@@ -132,6 +132,7 @@ func TestMonitorExitsViaCmdStop(t *testing.T) {
 	})
 
 	proc.CmdStop()
+	proc.Wait()
 
 	waitFor(t, 5*time.Second, "process stopped", func() bool {
 		return proc.Stopped()
@@ -171,6 +172,7 @@ func TestMonitorNoOrphanAfterProcessDeath(t *testing.T) {
 	}
 
 	proc.CmdStop()
+	proc.Wait()
 	waitFor(t, 5*time.Second, "process stopped", func() bool {
 		return proc.Stopped()
 	})
@@ -192,6 +194,7 @@ func TestCmdStopIdempotent(t *testing.T) {
 	proc.CmdStop()
 	proc.CmdStop()
 	proc.CmdStop()
+	proc.Wait()
 
 	waitFor(t, 5*time.Second, "process stopped", func() bool {
 		return proc.Stopped()

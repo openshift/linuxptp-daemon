@@ -214,7 +214,8 @@ type HardwareConfigManager struct {
 	// cache of hardware defaults keyed by hwDefPath to avoid repeated loads
 	hwDefaultsCache map[string]*HardwareDefaults
 	// cache of resolved clock IDs keyed by "interface:hwDefPath" to avoid repeated resolution
-	clockIDCache map[string]uint64
+	clockIDCache   map[string]uint64
+	clockIDCacheMu sync.Mutex
 	// current PtpConfig used for resolving clock chains (optional)
 	ptpConfig *ptpv1.PtpConfig
 	// ConfigMap loader for board label remapping (optional, can be nil)
@@ -257,6 +258,8 @@ func (hcm *HardwareConfigManager) SetConfigMapLoader(loader *BoardLabelMapLoader
 
 // getClockIDCached returns the clock ID for an interface, using cache to avoid repeated resolution
 func (hcm *HardwareConfigManager) getClockIDCached(iface string, hwDefPath string) (uint64, error) {
+	hcm.clockIDCacheMu.Lock()
+	defer hcm.clockIDCacheMu.Unlock()
 	cacheKey := fmt.Sprintf("%s:%s", iface, hwDefPath)
 
 	// Check cache first
@@ -287,7 +290,9 @@ func (hcm *HardwareConfigManager) UpdateHardwareConfig(hwConfigs []ptpv2alpha1.H
 	glog.Infof("Received hardware configuration update with %d hardware configs", len(hwConfigs))
 
 	// Clear clock ID cache for new hardware config processing
+	hcm.clockIDCacheMu.Lock()
 	hcm.clockIDCache = make(map[string]uint64)
+	hcm.clockIDCacheMu.Unlock()
 
 	// Resolve RHEL 10 npN interface name changes in hardware configs
 	if hcm.interfaceResolver != nil {

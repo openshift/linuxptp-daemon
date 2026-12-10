@@ -37,11 +37,15 @@ func (dn *Daemon) reportPluginStatus(profileName string, pluginErrors []error) {
 		}
 		return
 	}
+	ctx := context.Background()
+	if pm := dn.processManager; pm != nil && pm.ctx != nil {
+		ctx = pm.ctx
+	}
 
 	if len(pluginErrors) == 0 {
 		configName, originalProfileName, found := FindPtpConfigByProfileName(profileName)
 		if found {
-			UpdatePtpConfigCondition(dn.ptpClient, configName,
+			updatePtpConfigCondition(ctx, dn.ptpClient, configName,
 				ConditionTypeHardwarePluginReady,
 				metav1.ConditionTrue,
 				"HardwarePluginConfigured",
@@ -62,7 +66,7 @@ func (dn *Daemon) reportPluginStatus(profileName string, pluginErrors []error) {
 	for _, e := range pluginErrors {
 		msgs = append(msgs, e.Error())
 	}
-	UpdatePtpConfigCondition(dn.ptpClient, configName,
+	updatePtpConfigCondition(ctx, dn.ptpClient, configName,
 		ConditionTypeHardwarePluginReady,
 		metav1.ConditionFalse,
 		"HardwarePluginConfigError",
@@ -71,9 +75,9 @@ func (dn *Daemon) reportPluginStatus(profileName string, pluginErrors []error) {
 	)
 }
 
-// UpdatePtpConfigCondition updates a condition on the given PtpConfig's status.
-func UpdatePtpConfigCondition(ptpClient *ptpclient.Clientset, configName string, condType string, status metav1.ConditionStatus, reason, message string) {
-	ptpConfig, err := ptpClient.PtpV1().PtpConfigs(PtpNamespace).Get(context.TODO(), configName, metav1.GetOptions{})
+// updatePtpConfigCondition updates a condition on the given PtpConfig's status.
+func updatePtpConfigCondition(ctx context.Context, ptpClient *ptpclient.Clientset, configName string, condType string, status metav1.ConditionStatus, reason, message string) {
+	ptpConfig, err := ptpClient.PtpV1().PtpConfigs(PtpNamespace).Get(ctx, configName, metav1.GetOptions{})
 	if err != nil {
 		glog.Errorf("Failed to get PtpConfig %s/%s for status update: %v", PtpNamespace, configName, err)
 		return
@@ -89,7 +93,7 @@ func UpdatePtpConfigCondition(ptpClient *ptpclient.Clientset, configName string,
 
 	meta.SetStatusCondition(&ptpConfig.Status.Conditions, newCondition)
 
-	_, err = ptpClient.PtpV1().PtpConfigs(PtpNamespace).UpdateStatus(context.TODO(), ptpConfig, metav1.UpdateOptions{})
+	_, err = ptpClient.PtpV1().PtpConfigs(PtpNamespace).UpdateStatus(ctx, ptpConfig, metav1.UpdateOptions{})
 	if err != nil {
 		glog.Errorf("Failed to update PtpConfig %s/%s status: %v", PtpNamespace, configName, err)
 	} else {

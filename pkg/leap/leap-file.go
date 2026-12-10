@@ -35,9 +35,18 @@ const (
 	pmcWindowEndSeconds    = 60
 )
 
+type TimeLsIndication struct {
+	ublox.TimeLs
+	ProfileDone <-chan struct{}
+}
+
 type LeapManager struct {
+	mu          sync.RWMutex // protects the UTC offset snapshot
+	profileMu   sync.Mutex   // retirement joins admitted GNSS and PMC work
+	profileDone <-chan struct{}
+	retired     bool
 	// Ublox GNSS leap time indications channel
-	UbloxLsInd chan ublox.TimeLs
+	UbloxLsInd chan TimeLsIndication
 	// Close channel
 	Close chan bool
 	// ts2phc path of leap-seconds.list file
@@ -82,7 +91,7 @@ func New(kubeclient kubernetes.Interface, namespace string) (*LeapManager, error
 		defer lock.Unlock()
 		if LeapMgr == nil {
 			lm := &LeapManager{
-				UbloxLsInd:         make(chan ublox.TimeLs, 2),
+				UbloxLsInd:         make(chan TimeLsIndication, 2),
 				Close:              make(chan bool),
 				client:             kubeclient,
 				namespace:          namespace,
@@ -102,11 +111,13 @@ func New(kubeclient kubernetes.Interface, namespace string) (*LeapManager, error
 }
 
 func GetUtcOffset() int {
-	if LeapMgr != nil {
-		if time.Now().UTC().After(LeapMgr.utcOffsetTime) {
-			return LeapMgr.utcOffset
-		} else if len(LeapMgr.leapFile.LeapEvents) > 1 {
-			return LeapMgr.leapFile.LeapEvents[len(LeapMgr.leapFile.LeapEvents)-2].LeapSec
+	if l := LeapMgr; l != nil {
+		l.mu.RLock()
+		defer l.mu.RUnlock()
+		if time.Now().UTC().After(l.utcOffsetTime) {
+			return l.utcOffset
+		} else if len(l.leapFile.LeapEvents) > 1 {
+			return l.leapFile.LeapEvents[len(l.leapFile.LeapEvents)-2].LeapSec
 		}
 	}
 	glog.Fatal("failed to get UTC offset")
@@ -160,6 +171,8 @@ func parseLeapFile(b []byte) (*LeapFile, error) {
 }
 
 func (l *LeapManager) SetPtp4lConfigPath(path string) {
+	l.profileMu.Lock()
+	defer l.profileMu.Unlock()
 	glog.Info("set Leap manager ptp4l config file name to ", path)
 	l.ptp4lConfigPath = path
 }
@@ -167,8 +180,35 @@ func (l *LeapManager) SetPtp4lConfigPath(path string) {
 // SetAllowedLeapSources configures which GNSS leap second sources
 // are accepted by processLeapIndication. Keys are ublox.LeapSourceXxx constants.
 func (l *LeapManager) SetAllowedLeapSources(sources map[uint8]bool) {
+	l.profileMu.Lock()
+	defer l.profileMu.Unlock()
 	glog.Infof("set Leap manager allowed leap sources to %v", sources)
 	l.allowedLeapSources = sources
+}
+
+// RetireProfile leaves the node-wide leap file intact, but releases its PTP target.
+func (l *LeapManager) RetireProfile() {
+	l.profileMu.Lock()
+	defer l.profileMu.Unlock()
+	l.retired = true
+	l.ptp4lConfigPath = ""
+	l.pmcLeapSent = false
+	l.allowedLeapSources = map[uint8]bool{ublox.LeapSourceGPS: true}
+}
+
+func (l *LeapManager) BindProfile(done <-chan struct{}) {
+	l.profileMu.Lock()
+	defer l.profileMu.Unlock()
+	l.profileDone, l.retired = done, false
+}
+
+func (l *LeapManager) profileActive() bool {
+	select {
+	case <-l.profileDone:
+		return false
+	default:
+		return !l.retired
+	}
 }
 
 func (l *LeapManager) renderLeapData() (*bytes.Buffer, error) {
@@ -248,55 +288,63 @@ func (l *LeapManager) populateLeapData() error {
 func (l *LeapManager) Run() {
 	glog.Info("starting Leap file manager")
 	ticker := time.NewTicker(MaintenancePeriod)
+	defer ticker.Stop()
 	for {
 		select {
 		case v := <-l.UbloxLsInd:
-			l.handleLeapIndication(&v)
+			l.profileMu.Lock()
+			if v.ProfileDone == l.profileDone && l.profileActive() {
+				l.handleLeapIndication(&v.TimeLs)
+			}
+			l.profileMu.Unlock()
 		case <-l.Close:
 			LeapMgr = nil
 			return
 		case <-ticker.C:
-			if l.retryUpdate {
-				l.updateLeapConfigmap()
-			}
-			if l.IsLeapInWindow(time.Now().UTC(), -pmcWindowStartHours*time.Hour, -pmcWindowEndSeconds*time.Second) {
-				if !l.pmcLeapSent {
-					g, err := pmc.RunPMCExpGetGMSettings(l.ptp4lConfigPath)
-					if err != nil {
-						glog.Error("error in Leap:", err)
-						continue
-					}
-					leapDiff := l.leapFile.LeapEvents[len(l.leapFile.LeapEvents)-1].LeapSec - int(g.TimePropertiesDS.CurrentUtcOffset)
-					if leapDiff > 0 {
-						g.TimePropertiesDS.Leap59 = false
-						g.TimePropertiesDS.Leap61 = true
-					} else if leapDiff < 0 {
-						g.TimePropertiesDS.Leap59 = true
-						g.TimePropertiesDS.Leap61 = false
-					} else {
-						// No actual change in leap seconds, don't send anything
-						l.pmcLeapSent = true
-						continue
-					}
-					glog.Info("Sending PMC command in Leap window")
-					glog.Infof("Leap time properties: %++v", g.TimePropertiesDS)
-					err = pmc.RunPMCExpSetGMSettings(l.ptp4lConfigPath, g)
-					if err != nil {
-						glog.Error("failed to send PMC for Leap: ", err)
-						continue
-					}
-					l.pmcLeapSent = true
-				}
-			} else {
-				l.pmcLeapSent = false
-			}
+			l.maintain()
 		}
 	}
+}
+
+func (l *LeapManager) maintain() {
+	if l.retryUpdate {
+		l.updateLeapConfigmap()
+	}
+	l.profileMu.Lock()
+	defer l.profileMu.Unlock()
+	if !l.profileActive() || l.ptp4lConfigPath == "" {
+		return
+	}
+	if !l.IsLeapInWindow(time.Now().UTC(), -pmcWindowStartHours*time.Hour, -pmcWindowEndSeconds*time.Second) {
+		l.pmcLeapSent = false
+		return
+	}
+	if l.pmcLeapSent {
+		return
+	}
+	g, err := pmc.RunPMCExpGetGMSettings(l.ptp4lConfigPath)
+	if err != nil {
+		glog.Error("error in Leap:", err)
+		return
+	}
+	leapDiff := l.leapFile.LeapEvents[len(l.leapFile.LeapEvents)-1].LeapSec - int(g.TimePropertiesDS.CurrentUtcOffset)
+	if leapDiff != 0 && l.profileActive() {
+		g.TimePropertiesDS.Leap59 = leapDiff < 0
+		g.TimePropertiesDS.Leap61 = leapDiff > 0
+		glog.Infof("Sending PMC command in Leap window: %++v", g.TimePropertiesDS)
+		if err := pmc.RunPMCExpSetGMSettings(l.ptp4lConfigPath, g); err != nil {
+			glog.Error("failed to send PMC for Leap: ", err)
+			return
+		}
+	}
+	l.pmcLeapSent = true
 }
 
 // updateLeapFile updates a new leap event to the list of leap events, if provided
 func (l *LeapManager) updateLeapFile(leapTime time.Time,
 	leapSec int, currentTime time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 
 	startTime := time.Date(1900, time.January, 1, 0, 0, 0, 0, time.UTC)
 	if leapSec != 0 {
