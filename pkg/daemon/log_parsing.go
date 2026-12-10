@@ -66,7 +66,7 @@ func processWithParser(process *ptpProcess, output string) {
 		return
 	}
 
-	process.hasCollectedMetrics = true
+	process.setCollectedMetrics()
 	// Process metrics if available
 	if metrics != nil {
 		process.offset = metrics.Offset

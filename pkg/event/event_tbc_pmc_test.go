@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	fbprotocol "github.com/facebook/time/ptp/protocol"
@@ -461,4 +462,42 @@ func TestUpdateDownstreamData_MissingConfig_Returns(t *testing.T) {
 	// Returns synchronously before launching any goroutines
 	assert.Empty(t, mock.SnapshotSetCalls())
 	assert.Empty(t, mock.SnapshotGetCalls())
+}
+
+type blockedDownstreamPMC struct {
+	pmc.MockClient
+	started chan struct{}
+	release chan struct{}
+}
+
+func (m *blockedDownstreamPMC) SetExternalGMPropertiesNP(_ string, _ protocol.ExternalGrandmasterProperties) error {
+	close(m.started)
+	<-m.release
+	return nil
+}
+
+func TestProfileEventHandlerJoinsDownstreamWriter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		stop := make(chan struct{})
+		mock := &blockedDownstreamPMC{started: make(chan struct{}), release: make(chan struct{})}
+		pmc.SetMock(mock)
+		defer pmc.ResetMock()
+		e := Init("test", false, "", make(chan Event, 1), stop, nil, nil, nil)
+		e.LeadingClockData.controlledPortsConfig = testControlledCfg
+		e.clkSyncState[testCfgName] = &clockSyncState{state: PTP_LOCKED}
+		e.updateDownstreamData(testCfgName)
+		<-mock.started
+		done := make(chan struct{})
+		go func() { defer close(done); e.ProcessEvents() }()
+		close(stop)
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Error("event handler returned before its PMC writer")
+		default:
+		}
+		close(mock.release)
+		<-done
+		assert.Empty(t, mock.SnapshotSetCalls(), "no next PMC write after retirement")
+	})
 }

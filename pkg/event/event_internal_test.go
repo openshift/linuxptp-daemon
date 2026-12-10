@@ -1434,7 +1434,7 @@ func TestApplyingSkipsUpdateBCState(t *testing.T) {
 
 	e.SetApplying(true)
 	ch := make(chan Event, 4)
-	closeCh := make(chan bool)
+	closeCh := make(chan struct{})
 	e.processChannel = ch
 	e.closeCh = closeCh
 	go e.ProcessEvents()
@@ -1443,7 +1443,7 @@ func TestApplyingSkipsUpdateBCState(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	ch <- makeBCEvent(DPLL, PTP_HOLDOVER, 10, false)
 	time.Sleep(100 * time.Millisecond)
-	closeCh <- true
+	close(closeCh)
 	time.Sleep(50 * time.Millisecond)
 
 	assert.Equal(t, PTP_LOCKED, e.clkSyncState[cfg].state,

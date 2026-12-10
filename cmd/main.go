@@ -136,7 +136,6 @@ func main() {
 	}
 
 	stopCh := make(chan struct{})
-	defer close(stopCh)
 
 	ptpConfUpdate, err := daemon.NewLinuxPTPConfUpdate()
 	if err != nil {
@@ -161,8 +160,6 @@ func main() {
 	}
 
 	hwconfigs := []ptpv1.HwConfig{}
-	refreshNodePtpDevice := true
-	closeProcessManager := make(chan bool)
 	lm, err := leap.New(kubeClient, daemon.PtpNamespace)
 	if err != nil {
 		glog.Error("failed to initialize Leap manager, ", err)
@@ -190,12 +187,12 @@ func main() {
 		stopCh,
 		plugins,
 		&hwconfigs,
-		&refreshNodePtpDevice,
-		closeProcessManager,
 		cp.pmcPollInterval,
 		tracker,
 	)
-	go daemonInstance.Run()
+	daemonDone := make(chan struct{})
+	go func() { defer close(daemonDone); daemonInstance.Run() }()
+	defer func() { close(stopCh); <-daemonDone }()
 
 	tickerPull := time.NewTicker(time.Second * time.Duration(cp.updateInterval))
 	defer tickerPull.Stop()
@@ -218,12 +215,12 @@ func main() {
 	// Determine and run the appropriate operation mode
 	if cp.useController {
 		if cp.enablePtpConfigController {
-			runFullControllerMode(cfg, cp, nodeName, ptpConfUpdate, daemonInstance, ptpClient, nodeName, &hwconfigs, &refreshNodePtpDevice, tickerPull, sigCh, closeProcessManager)
+			runFullControllerMode(cfg, cp, nodeName, ptpConfUpdate, daemonInstance, nodeName, tickerPull, sigCh)
 		} else {
-			runHybridMode(cfg, cp, nodeName, ptpConfUpdate, daemonInstance, ptpClient, nodeName, &hwconfigs, &refreshNodePtpDevice, tickerPull, sigCh, closeProcessManager)
+			runHybridMode(cfg, cp, nodeName, ptpConfUpdate, daemonInstance, nodeName, tickerPull, sigCh)
 		}
 	} else {
-		runLegacyMode(cp, nodeName, ptpConfUpdate, ptpClient, nodeName, &hwconfigs, &refreshNodePtpDevice, tickerPull, sigCh, closeProcessManager)
+		runLegacyMode(cp, ptpConfUpdate, daemonInstance, nodeName, tickerPull, sigCh)
 	}
 }
 
@@ -318,7 +315,7 @@ func setupControllerManager(cfg *rest.Config, nodeName string, ptpConfUpdate *da
 }
 
 // runFullControllerMode runs in full controller mode with both PtpConfig and HardwareConfig controllers
-func runFullControllerMode(cfg *rest.Config, cp *cliParams, nodeName string, ptpConfUpdate *daemon.LinuxPTPConfUpdate, daemonInstance *daemon.Daemon, ptpClient *ptpclient.Clientset, nodeNameForDevice string, hwconfigs *[]ptpv1.HwConfig, refreshNodePtpDevice *bool, tickerPull *time.Ticker, sigCh chan os.Signal, closeProcessManager chan bool) {
+func runFullControllerMode(cfg *rest.Config, cp *cliParams, nodeName string, ptpConfUpdate *daemon.LinuxPTPConfUpdate, daemonInstance *daemon.Daemon, nodeNameForDevice string, tickerPull *time.Ticker, sigCh chan os.Signal) {
 	glog.Info("Running in full controller mode - PtpConfig and HardwareConfig resources will be watched automatically")
 
 	// Setup controller manager
@@ -354,13 +351,9 @@ func runFullControllerMode(cfg *rest.Config, cp *cliParams, nodeName string, ptp
 		case <-tickerPull.C:
 			glog.V(2).Infof("ticker pull (full controller mode)")
 			// Run a loop to update the device status
-			if *refreshNodePtpDevice {
-				go daemon.RunDeviceStatusUpdate(ptpClient, nodeNameForDevice, hwconfigs)
-				*refreshNodePtpDevice = false
-			}
+			daemonInstance.RefreshDeviceStatus(nodeNameForDevice)
 		case sig := <-sigCh:
 			glog.Info("signal received, shutting down", sig)
-			closeProcessManager <- true
 			cmSetup.mgrCancel() // Stop the controller manager
 			return
 		}
@@ -368,7 +361,7 @@ func runFullControllerMode(cfg *rest.Config, cp *cliParams, nodeName string, ptp
 }
 
 // runHybridMode runs in hybrid mode with HardwareConfig controller and file-based PtpConfig
-func runHybridMode(cfg *rest.Config, cp *cliParams, nodeName string, ptpConfUpdate *daemon.LinuxPTPConfUpdate, daemonInstance *daemon.Daemon, ptpClient *ptpclient.Clientset, nodeNameForDevice string, hwconfigs *[]ptpv1.HwConfig, refreshNodePtpDevice *bool, tickerPull *time.Ticker, sigCh chan os.Signal, closeProcessManager chan bool) {
+func runHybridMode(cfg *rest.Config, cp *cliParams, nodeName string, ptpConfUpdate *daemon.LinuxPTPConfUpdate, daemonInstance *daemon.Daemon, nodeNameForDevice string, tickerPull *time.Ticker, sigCh chan os.Signal) {
 	glog.Info("Running in hybrid mode - HardwareConfig controller active, PtpConfig from files")
 
 	// Setup controller manager
@@ -384,10 +377,7 @@ func runHybridMode(cfg *rest.Config, cp *cliParams, nodeName string, ptpConfUpda
 		case <-tickerPull.C:
 			glog.V(2).Infof("ticker pull (hybrid mode)")
 			// Run a loop to update the device status
-			if *refreshNodePtpDevice {
-				go daemon.RunDeviceStatusUpdate(ptpClient, nodeNameForDevice, hwconfigs)
-				*refreshNodePtpDevice = false
-			}
+			daemonInstance.RefreshDeviceStatus(nodeNameForDevice)
 
 			// Read PtpConfig from file
 			if fileErr := readAndUpdatePtpConfigFromFile(cp.profileDir, nodeNameForDevice, ptpConfUpdate); fileErr != nil {
@@ -401,7 +391,6 @@ func runHybridMode(cfg *rest.Config, cp *cliParams, nodeName string, ptpConfUpda
 			}
 		case sig := <-sigCh:
 			glog.Info("signal received, shutting down", sig)
-			closeProcessManager <- true
 			cmSetup.mgrCancel() // Stop the controller manager
 			return
 		}
@@ -409,7 +398,7 @@ func runHybridMode(cfg *rest.Config, cp *cliParams, nodeName string, ptpConfUpda
 }
 
 // runLegacyMode runs in legacy file-based mode without any controllers
-func runLegacyMode(cp *cliParams, _ string, ptpConfUpdate *daemon.LinuxPTPConfUpdate, ptpClient *ptpclient.Clientset, nodeNameForDevice string, hwconfigs *[]ptpv1.HwConfig, refreshNodePtpDevice *bool, tickerPull *time.Ticker, sigCh chan os.Signal, closeProcessManager chan bool) {
+func runLegacyMode(cp *cliParams, ptpConfUpdate *daemon.LinuxPTPConfUpdate, daemonInstance *daemon.Daemon, nodeNameForDevice string, tickerPull *time.Ticker, sigCh chan os.Signal) {
 	glog.Info("Running in legacy file-based mode (no controllers)")
 
 	for {
@@ -417,10 +406,7 @@ func runLegacyMode(cp *cliParams, _ string, ptpConfUpdate *daemon.LinuxPTPConfUp
 		case <-tickerPull.C:
 			glog.V(2).Infof("ticker pull (legacy mode)")
 			// Run a loop to update the device status
-			if *refreshNodePtpDevice {
-				go daemon.RunDeviceStatusUpdate(ptpClient, nodeNameForDevice, hwconfigs)
-				*refreshNodePtpDevice = false
-			}
+			daemonInstance.RefreshDeviceStatus(nodeNameForDevice)
 
 			// Read PtpConfig from file
 			if fileErr := readAndUpdatePtpConfigFromFile(cp.profileDir, nodeNameForDevice, ptpConfUpdate); fileErr != nil {
@@ -428,7 +414,6 @@ func runLegacyMode(cp *cliParams, _ string, ptpConfUpdate *daemon.LinuxPTPConfUp
 			}
 		case sig := <-sigCh:
 			glog.Info("signal received, shutting down", sig)
-			closeProcessManager <- true
 			return
 		}
 	}

@@ -4,6 +4,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -179,6 +180,33 @@ func TestInvokeSetEnabled_NilSafe(_ *testing.T) {
 	data := newTestPluginData(true)
 	pluginData := (*data).(*ntpFailoverPluginData)
 	invokeSetEnabled(pluginData, chronydPname, false) // no callback registered
+}
+
+func TestRetiredFailoverDropsQueuedCallbacks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		plugin, data := NtpFailover("ntpfailover")
+		d := (*data).(*ntpFailoverPluginData)
+		stop := make(chan struct{})
+		wait := plugin.BindProfile(data, stop)
+		entered, release := make(chan struct{}), make(chan struct{})
+		var calls int
+		d.cmdSetEnabled[chronydPname] = func(enabled bool) {
+			calls++
+			if !enabled {
+				close(entered)
+				<-release
+			}
+		}
+		invokeSetEnabled(d, chronydPname, false)
+		<-entered
+		invokeSetEnabled(d, chronydPname, true)
+		close(stop)
+		close(release)
+		wait()
+		if calls != 1 {
+			t.Fatalf("retired failover executed %d callbacks, want 1", calls)
+		}
+	})
 }
 
 func TestInvokeSetEnabled_SerializesPerProcess(t *testing.T) {

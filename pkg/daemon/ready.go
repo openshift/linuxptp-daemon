@@ -23,8 +23,12 @@ type ReadyTracker struct {
 func (rt *ReadyTracker) Ready() (bool, string) {
 	rt.mutex.Lock()
 	defer rt.mutex.Unlock()
+	return rt.readyLocked()
+}
 
-	if !rt.config {
+func (rt *ReadyTracker) readyLocked() (bool, string) {
+	pm := rt.processManager
+	if !rt.config || pm == nil || (pm.ctx != nil && pm.ctx.Err() != nil) {
 		return false, "Config not applied"
 	}
 
@@ -35,17 +39,23 @@ func (rt *ReadyTracker) Ready() (bool, string) {
 	notRunning := strings.Builder{}
 	noMetrics := strings.Builder{}
 	activeCount := 0
-	for _, p := range rt.processManager.process {
-		if p == nil || p.skipInitialStartup != "" {
+	for _, p := range pm.process {
+		if p == nil {
+			continue
+		}
+		p.execMutex.Lock()
+		delayed, stopped, collected := p.skipInitialStartup != "", p.stopped, p.hasCollectedMetrics
+		p.execMutex.Unlock()
+		if delayed {
 			continue
 		}
 		activeCount++
-		if p.Stopped() {
+		if stopped {
 			if notRunning.Len() > 0 {
 				notRunning.WriteString(", ")
 			}
 			notRunning.WriteString(p.name)
-		} else if !p.hasCollectedMetrics {
+		} else if !collected {
 			if noMetrics.Len() > 0 {
 				noMetrics.WriteString(", ")
 			}
@@ -74,6 +84,12 @@ func (rt *ReadyTracker) setConfig(v bool) {
 	rt.mutex.Unlock()
 }
 
+func (rt *ReadyTracker) setProcessManager(pm *ProcessManager) {
+	rt.mutex.Lock()
+	defer rt.mutex.Unlock()
+	rt.processManager = pm
+}
+
 type readyHandler struct {
 	tracker *ReadyTracker
 }
@@ -93,14 +109,26 @@ type metricHandler struct {
 
 func (h metricHandler) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 	glog.V(14).Info("/emit-logs: handler invoked")
-	if isReady, _ := h.tracker.Ready(); !isReady {
+	h.tracker.mutex.Lock()
+	pm := h.tracker.processManager
+	isReady, _ := h.tracker.readyLocked()
+	h.tracker.mutex.Unlock()
+	if pm == nil || (pm.ctx != nil && !pm.admit()) {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if pm.ctx != nil {
+		defer pm.work.Done()
+	}
+	gate := pm.liveGate
+	if !isReady {
 		glog.V(14).Info("/emit-logs: not ready, opening gate early and returning 204")
 		w.WriteHeader(http.StatusNoContent)
 		// Open the gate even when not ready: processes need to start writing
 		// to collect metrics and become ready. No stale state exists yet, so
 		// there is nothing harmful to replay.
-		if dn := h.tracker.processManager.daemon; dn != nil {
-			dn.liveGate.Open()
+		if gate != nil {
+			gate.Open()
 		}
 		return
 	}
@@ -109,21 +137,22 @@ func (h metricHandler) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 	// Emit replay data synchronously so the live gate is only opened after
 	// all replay state has been written to the socket.
 	glog.V(14).Info("/emit-logs: starting synchronous replay (EmitClockSyncLogs + EmitPortRoleLogs)")
-	eventHandler := h.tracker.processManager.ptpEventHandler
+	eventHandler := pm.ptpEventHandler
 	eventHandler.EmitClockSyncLogs()
 	eventHandler.EmitPortRoleLogs()
 	glog.V(14).Info("/emit-logs: synchronous replay complete, opening liveGate")
 
 	// Open the live gate: ptp4l processes may now write to the socket.
-	if dn := h.tracker.processManager.daemon; dn != nil {
-		dn.liveGate.Open()
+	if gate != nil {
+		gate.Open()
 	}
 
 	// Non-critical emits can remain async.
 	glog.V(14).Info("/emit-logs: firing async emits (ProcessStatusLogs, ClockClassLogs)")
-	processManager := h.tracker.processManager
-	go processManager.EmitProcessStatusLogs()
-	go processManager.EmitClockClassLogs()
+	if pm.ctx != nil {
+		pm.startWork(pm.EmitProcessStatusLogs)
+		pm.startWork(pm.EmitClockClassLogs)
+	}
 }
 
 type portAliasesHandler struct{}

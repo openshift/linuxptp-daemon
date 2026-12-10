@@ -76,12 +76,6 @@ type ClockClassRequest struct {
 	clockAccuracy fbprotocol.ClockAccuracy
 }
 
-var (
-	//  make sure only one clock class update is tried if it fails next  try will pass
-	// this will also stop flooding
-	clockClassRequestCh = make(chan ClockClassRequest, 1)
-)
-
 const (
 	// GM ..
 	GM ClockType = "GM"
@@ -170,10 +164,12 @@ type EventHandler struct {
 	stdoutSocket       string
 	stdoutToSocket     bool
 	processChannel     <-chan Event
-	closeCh            chan bool
-	conn               net.Conn   // event socket connection, guarded by connMu
-	connMu             sync.Mutex // separate mutex for conn to avoid deadlocks with embedded sync.Mutex
-	reconnectMu        sync.Mutex // serializes reconnection attempts to prevent leaked connections
+	closeCh            <-chan struct{}
+	clockClassRequests chan ClockClassRequest
+	workers            sync.WaitGroup // only the event loop admits workers
+	conn               net.Conn       // event socket connection, guarded by connMu
+	connMu             sync.Mutex     // separate mutex for conn to avoid deadlocks with embedded sync.Mutex
+	reconnectMu        sync.Mutex     // serializes reconnection attempts to prevent leaked connections
 	data               map[string][]*Data
 	offsetMetric       *prometheus.GaugeVec
 	clockMetric        *prometheus.GaugeVec
@@ -260,13 +256,14 @@ type Event struct {
 }
 
 // Init ... initialize event manager
-func Init(nodeName string, stdOutToSocket bool, socketName string, processChannel chan Event, closeCh chan bool,
+func Init(nodeName string, stdOutToSocket bool, socketName string, processChannel chan Event, closeCh <-chan struct{},
 	offsetMetric *prometheus.GaugeVec, clockMetric *prometheus.GaugeVec, clockClassMetric *prometheus.GaugeVec) *EventHandler {
 	return &EventHandler{
 		nodeName:           nodeName,
 		stdoutSocket:       socketName,
 		stdoutToSocket:     stdOutToSocket,
 		closeCh:            closeCh,
+		clockClassRequests: make(chan ClockClassRequest, 1),
 		processChannel:     processChannel,
 		data:               map[string][]*Data{},
 		clockMetric:        clockMetric,
@@ -671,12 +668,15 @@ func (e *EventHandler) hasMetric(name string) (*prometheus.GaugeVec, bool) {
 // which calls UpdateClockClass to read the local GRANDMASTER_SETTINGS_NP and determine
 // the correct clock class for the local clock (e.g., 255 for OC slave).
 func (e *EventHandler) AnnounceClockClass(clockClass fbprotocol.ClockClass, clockAcc fbprotocol.ClockAccuracy, cfgName string, clockType ClockType) {
+	if e.stopping() {
+		return
+	}
 	e.announceClockClass(clockClass, clockAcc, cfgName)
 	// Non-blocking send to trigger UpdateClockClass in the ProcessEvents goroutine.
 	// For non-GM clock types (OC/BC), UpdateClockClass reads the local GRANDMASTER_SETTINGS_NP
 	// to determine the correct clock class (e.g., 255 for OC slave).
 	select {
-	case clockClassRequestCh <- ClockClassRequest{
+	case e.clockClassRequests <- ClockClassRequest{
 		cfgName:       cfgName,
 		clockClass:    clockClass,
 		clockType:     clockType,
@@ -735,6 +735,9 @@ func (e *EventHandler) emitClockClass(clockClass fbprotocol.ClockClass, cfgName 
 func (e *EventHandler) reconnectEventSocket() bool {
 	e.reconnectMu.Lock()
 	defer e.reconnectMu.Unlock()
+	if e.stopping() {
+		return false
+	}
 
 	// Another goroutine may have already reconnected while we were waiting for the lock.
 	if e.getConn() != nil {
@@ -759,6 +762,10 @@ func (e *EventHandler) reconnectEventSocket() bool {
 		glog.Errorf("failed to reconnect to event socket %s: %v", e.stdoutSocket, err)
 	}
 	if newConn != nil {
+		if e.stopping() {
+			_ = newConn.Close()
+			return false
+		}
 		e.setConn(newConn)
 		return true
 	}
@@ -770,6 +777,9 @@ func (e *EventHandler) reconnectEventSocket() bool {
 // Returns true if the connection is still usable for subsequent writes,
 // false if the connection is unavailable and remaining writes should be skipped.
 func (e *EventHandler) writeLogToSocket(l string) bool {
+	if e.stopping() {
+		return false
+	}
 	if !strings.HasSuffix(l, "\n") {
 		l += "\n"
 	}
@@ -816,35 +826,29 @@ func (e *EventHandler) writeLogToSocket(l string) bool {
 	return true
 }
 
+func (e *EventHandler) stopping() bool {
+	select {
+	case <-e.closeCh:
+		return true
+	default:
+		return false
+	}
+}
+
 // ProcessEvents ... process events to generate new events
 func (e *EventHandler) ProcessEvents() {
-	redialClockClass := true
-
+	loopDone := make(chan struct{})
 	defer func() {
+		close(loopDone)
+		e.workers.Wait()
 		if e.stdoutToSocket {
 			e.setConn(nil) // closes the connection if present
 		}
 	}()
 	var lastClockState PTPState
 
-	// Establish initial connection to the event socket using exponential backoff.
-	// Retries indefinitely until connected or the handler is shutting down.
-	if e.stdoutToSocket {
-		for !e.reconnectEventSocket() {
-			// reconnectEventSocket returns false on shutdown or exhausted retries;
-			// check for shutdown before retrying
-			select {
-			case <-e.closeCh:
-				return
-			default:
-				glog.Warning("Initial connection to event socket failed, retrying in 1 second...")
-				time.Sleep(1 * time.Second)
-			}
-		}
-	}
-
-	if redialClockClass {
-		go func() {
+	{
+		e.workers.Go(func() {
 			defer func() {
 				if err := recover(); err != nil {
 					glog.Errorf("restored from clock class update: %s", err)
@@ -852,9 +856,13 @@ func (e *EventHandler) ProcessEvents() {
 			}()
 			cfgName := ""
 			classTicker := time.NewTicker(60 * time.Second)
-			for {
+			defer classTicker.Stop()
+			for !e.stopping() {
 				select {
-				case clk := <-clockClassRequestCh:
+				case clk := <-e.clockClassRequests:
+					if e.stopping() {
+						return
+					}
 					cfgName = clk.cfgName
 					// TODO: UpdateClockClass produces the wrong value for BC, investigate and fix.
 					if clk.clockType != BC {
@@ -868,6 +876,8 @@ func (e *EventHandler) ProcessEvents() {
 					}
 
 				case <-e.closeCh:
+					return
+				case <-loopDone:
 					return
 				case <-classTicker.C: // send clock class event 60 secs interval
 					if !e.stdoutToSocket {
@@ -911,17 +921,20 @@ func (e *EventHandler) ProcessEvents() {
 					}
 				}
 			}
-		}()
-		redialClockClass = false
+		})
 	}
 	glog.Info("starting state monitoring...")
 	for {
 		select {
-		case event := <-e.processChannel: // for non GM this thread will be in sleep forever
+		case event, ok := <-e.processChannel:
+			if !ok || e.stopping() {
+				return
+			}
 			// ts2phc[123455]:[ts2phc.0.config] 12345 s0 offset/gps
 			// replace ts2phc logs here
 			if event.Reset { // clean up
 				debug.ClearState() // clear any state data used for debug
+				e.Lock()
 				e.LeadingClockData = newLeadingClockParams()
 				if event.Source == TS2PHC {
 					e.unregisterMetrics(event.CfgName, "")
@@ -938,12 +951,11 @@ func (e *EventHandler) ProcessEvents() {
 							}
 						}
 					}
-					e.Lock()
 					delete(e.clkSyncState, event.CfgName) // delete the clkSyncState
-					e.Unlock()
 					e.outOfSpec = false
 					e.frequencyTraceable = false
 				}
+				e.Unlock()
 				continue
 			}
 			var logOut []string
@@ -964,9 +976,9 @@ func (e *EventHandler) ProcessEvents() {
 				var clockState clockSyncState
 				var dataDetails *DataDetails
 				if event.ClockType == GM {
-					dataDetails = e.addEvent(event)
 					// Computes GM state
 					e.Lock()
+					dataDetails = e.addEvent(event)
 					clockState = e.updateGMState(event.CfgName)
 					e.Unlock()
 					if clockState.state != PTP_LOCKED {
@@ -995,7 +1007,7 @@ func (e *EventHandler) ProcessEvents() {
 						e.emitClockClass(clockState.clockClass, event.CfgName)
 					}
 					if needsDownstreamUpdate {
-						go e.updateDownstreamData(event.CfgName)
+						e.updateDownstreamData(event.CfgName)
 					}
 				}
 				logDataValues = dataDetails.logData
@@ -1044,7 +1056,10 @@ func (e *EventHandler) ProcessEvents() {
 					}
 				}
 				if event.ClockType == GM {
-					clockState.clockAccuracy = e.clockAccuracy
+					e.Lock()
+					currentClass, currentAccuracy := e.clockClass, e.clockAccuracy
+					e.Unlock()
+					clockState.clockAccuracy = currentAccuracy
 
 					if ptp, isPTP := event.Data.(*PTPData); isPTP && event.Source == DPLL {
 						if clockState.clockClass == fbprotocol.ClockClass7 || clockState.clockClass == protocol.ClockClassOutOfSpec {
@@ -1059,23 +1074,21 @@ func (e *EventHandler) ProcessEvents() {
 					}
 
 					if clockState.clockClass != protocol.ClockClassUninitialized &&
-						(clockState.clockClass != e.clockClass || clockState.clockAccuracy != e.clockAccuracy) {
+						(clockState.clockClass != currentClass || clockState.clockAccuracy != currentAccuracy) {
 						glog.Infof("clock class change request from %d to %d with clock accuracy from %d to %d",
-							uint8(e.clockClass), uint8(clockState.clockClass), uint8(e.clockAccuracy), uint8(clockState.clockAccuracy))
+							uint8(currentClass), uint8(clockState.clockClass), uint8(currentAccuracy), uint8(clockState.clockAccuracy))
 						debug.UpdateClockClass(uint8(clockState.clockClass))
-						go func() {
-							select {
-							case clockClassRequestCh <- ClockClassRequest{
-								cfgName:       event.CfgName,
-								clockState:    clockState.state,
-								clockType:     event.ClockType,
-								clockClass:    clockState.clockClass,
-								clockAccuracy: clockState.clockAccuracy,
-							}:
-							default:
-								glog.Error("clock class request busy updating previous request, will try next event")
-							}
-						}()
+						select {
+						case e.clockClassRequests <- ClockClassRequest{
+							cfgName:       event.CfgName,
+							clockState:    clockState.state,
+							clockType:     event.ClockType,
+							clockClass:    clockState.clockClass,
+							clockAccuracy: clockState.clockAccuracy,
+						}:
+						default:
+							glog.Error("clock class request busy updating previous request, will try next event")
+						}
 					}
 					if lastClockState != clockState.state {
 						glog.Infof("PTP State: %v, Clock Class %d Time %s sourceLost %v", clockState.state, clockState.clockClass, time.Now(), clockState.sourceLost)
@@ -1175,6 +1188,8 @@ func (e *EventHandler) updateClockClass(cfgName string, clkClass fbprotocol.Cloc
 
 // GetPTPState ...
 func (e *EventHandler) GetPTPState(source EventSource, cfgName string) PTPState {
+	e.Lock()
+	defer e.Unlock()
 	if m, ok := e.data[cfgName]; ok {
 		for _, v := range m {
 			if v.ProcessName == source {
@@ -1301,6 +1316,22 @@ func (e *EventHandler) unregisterMetrics(configName string, processName string) 
 	}
 }
 
+// Retire releases generation-owned output after the handler and its producers have joined.
+func (e *EventHandler) Retire() {
+	if e.stdoutToSocket {
+		e.setConn(nil)
+		return
+	}
+	for cfg := range e.data {
+		e.unregisterMetrics(cfg, "")
+	}
+	if e.clockClassMetric != nil {
+		for cfg := range e.clkSyncState {
+			e.clockClassMetric.Delete(prometheus.Labels{"process": PTP4lProcessName, "config": cfg, "node": e.nodeName})
+		}
+	}
+}
+
 // GetData returns the queried Data and create one if not exist
 func (e *EventHandler) GetData(cfgName string, processName EventSource) *Data {
 	if e.data[cfgName] == nil {
@@ -1334,11 +1365,17 @@ func (e *EventHandler) addEvent(event Event) *DataDetails {
 
 // UpdateClockClass ... update clock class
 func (e *EventHandler) UpdateClockClass(clk ClockClassRequest) {
+	if e.stopping() {
+		return
+	}
 	getter := func(cfgName string) (protocol.GrandmasterSettings, error) {
 		cfgName = strings.Replace(cfgName, TS2PHCProcessName, PTP4lProcessName, 1)
 		return pmc.GetGMSettings(cfgName)
 	}
 	setter := func(cfgName string, g protocol.GrandmasterSettings) error {
+		if e.stopping() {
+			return context.Canceled
+		}
 		cfgName = strings.Replace(cfgName, TS2PHCProcessName, PTP4lProcessName, 1)
 		if err := pmc.SetGMSettings(cfgName, g); err != nil {
 			return fmt.Errorf("failed to update GRANDMASTER_SETTINGS_NP: %s", err)
@@ -1347,6 +1384,9 @@ func (e *EventHandler) UpdateClockClass(clk ClockClassRequest) {
 	}
 	classErr, clockClass, clockAccuracy := e.updateClockClass(clk.cfgName, clk.clockClass, clk.clockType, clk.clockAccuracy,
 		getter, setter)
+	if e.stopping() {
+		return
+	}
 	glog.Infof("received %s,%v,%s,%v", clk.cfgName, clk.clockClass, clk.clockType, clk.clockAccuracy)
 	if classErr != nil {
 		glog.Errorf("error updating clock class %s", classErr)

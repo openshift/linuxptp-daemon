@@ -21,7 +21,6 @@ func newTestEventHandler(socketPath string) *EventHandler {
 	return &EventHandler{
 		stdoutSocket:   socketPath,
 		stdoutToSocket: true,
-		closeCh:        make(chan bool, 1),
 		clkSyncState:   map[string]*clockSyncState{},
 	}
 }
@@ -221,9 +220,11 @@ func TestWriteLogToSocket_BrokenPipeClearsConn(t *testing.T) {
 	e := newTestEventHandler("/nonexistent/test.sock")
 	e.setConn(client)
 
+	done := make(chan struct{})
+	e.closeCh = done
 	go func() {
 		time.Sleep(50 * time.Millisecond)
-		e.closeCh <- true
+		close(done)
 	}()
 
 	result := e.writeLogToSocket("test message\n")
@@ -253,9 +254,11 @@ func TestReconnectEventSocket_FailsWithNoSocket(t *testing.T) {
 	e := newTestEventHandler("/nonexistent/path/test.sock")
 
 	// Send shutdown signal shortly after to abort reconnect backoff quickly.
+	done := make(chan struct{})
+	e.closeCh = done
 	go func() {
 		time.Sleep(50 * time.Millisecond)
-		e.closeCh <- true
+		close(done)
 	}()
 
 	result := e.reconnectEventSocket()
@@ -279,9 +282,11 @@ func TestReconnectEventSocket_RespondsToShutdown(t *testing.T) {
 	e := newTestEventHandler("/nonexistent/path/test.sock")
 
 	// Signal shutdown before calling reconnect.
+	done := make(chan struct{})
+	e.closeCh = done
 	go func() {
 		time.Sleep(10 * time.Millisecond)
-		e.closeCh <- true
+		close(done)
 	}()
 
 	start := time.Now()
@@ -612,7 +617,9 @@ func TestEmitClockClass_WritesToSocket(t *testing.T) {
 func TestEmitClockClass_NilConnectionNoWrite(_ *testing.T) {
 	e := newTestEventHandler("")
 	// conn is nil by default; signal closeCh so reconnect exits immediately
-	e.closeCh <- true
+	done := make(chan struct{})
+	e.closeCh = done
+	close(done)
 	// should not panic
 	e.emitClockClass(fbprotocol.ClockClass(6), "ptp4l.0.config")
 }
