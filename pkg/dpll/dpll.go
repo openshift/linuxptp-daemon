@@ -99,6 +99,8 @@ type DpllConfig struct {
 	frequencyTraceable     bool
 	state                  event.PTPState
 	processState           process.State
+	hasMonitored           bool // reached Running since the last intentional start
+	onRestart              func()
 	holdoverEstimate       int64
 	closing                bool
 	sourceLost             bool
@@ -269,12 +271,6 @@ func (d *DpllConfig) State() process.State {
 	return d.processState
 }
 
-func (d *DpllConfig) setProcessState(s process.State) {
-	d.Lock()
-	d.processState = s
-	d.Unlock()
-}
-
 // MarkDead records a failed start without overriding a running or stopping process.
 func (d *DpllConfig) MarkDead() {
 	process.MarkDead(&d.RWMutex, &d.processState)
@@ -344,6 +340,10 @@ func (d *DpllConfig) Stop() error {
 func (d *DpllConfig) requestStop() bool {
 	d.Lock()
 	defer d.Unlock()
+	// A dead process is intentionally stopped; the next start is not a recovery.
+	if d.processState == process.Dead {
+		d.processState = process.Stopped
+	}
 	if d.processState == process.Created || d.processState == process.Stopping || d.processState == process.Stopped || d.processState == process.Dead {
 		return false
 	}
@@ -415,6 +415,8 @@ func (d *DpllConfig) Start(_ context.Context) error {
 	case process.Stopping:
 		d.Unlock()
 		return fmt.Errorf("%s is stopping", d.Name())
+	case process.Stopped:
+		d.hasMonitored = false
 	}
 	d.stopCh = make(chan struct{})
 	d.closing = false
@@ -434,24 +436,39 @@ func (d *DpllConfig) run() {
 				d.requestStop() // Release any holdover worker even before ProcessManager calls Stop.
 			}
 			d.workers.Wait() // netlink has closed, so no new holdover work can be added
-			if d.State() == process.Stopping {
-				d.setProcessState(process.Stopped)
+			// Decide the terminal state under one lock hold so Stop cannot interleave.
+			d.Lock()
+			if d.processState == process.Stopping {
+				d.processState = process.Stopped
 			} else {
-				d.setProcessState(process.Dead)
+				d.processState = process.Dead
 			}
+			d.Unlock()
 			d.emitProcessStatus(0)
 		}()
-		// The monitor and Stop share the child state.
-		d.Lock()
-		if d.closing || !d.processConfig.ProfileGeneration.Active() {
-			d.Unlock()
-			return
-		}
-		d.processState = process.Running
-		d.Unlock()
-		d.emitProcessStatus(1)
 		d.MonitorDpll()
 	}()
+}
+
+func (d *DpllConfig) monitorStarted() {
+	d.Lock()
+	if d.processState != process.Starting || !d.processConfig.ProfileGeneration.Active() {
+		d.Unlock()
+		return
+	}
+	recovered := d.hasMonitored
+	d.processState = process.Running
+	d.hasMonitored = true
+	d.Unlock()
+	if recovered && d.onRestart != nil {
+		d.onRestart()
+	}
+	d.emitProcessStatus(1)
+}
+
+// WithRestartCallback reports when monitoring resumes after an unexpected exit.
+func WithRestartCallback(callback func()) Option {
+	return func(d *DpllConfig) { d.onRestart = callback }
 }
 
 // NewDpll ... create new DPLL process
@@ -749,6 +766,7 @@ func (d *DpllConfig) connectNetlinkMonitor() (_ *genetlink.Conn, err error) {
 	if err = c.JoinGroup(mcastID); err != nil {
 		return nil, err
 	}
+	d.monitorStarted()
 	return c, nil
 }
 
@@ -784,6 +802,7 @@ func (d *DpllConfig) MonitorDpll() {
 		stopCh := d.stopCh
 		d.RUnlock()
 		if stopCh != nil {
+			d.monitorStarted()
 			<-stopCh
 		}
 		return

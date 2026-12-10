@@ -2,7 +2,9 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -14,6 +16,7 @@ import (
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/plugin"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/process"
 	ptpv1 "github.com/k8snetworkplumbingwg/ptp-operator/api/v1"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -354,6 +357,73 @@ func TestPtpProcessNilCmdDead(t *testing.T) {
 	waitProcessStatus(t, ch, PtpProcessDown)
 }
 
+type startErrorCmd struct{ *MockCmd }
+
+func (c *startErrorCmd) Start() error      { return errors.New("exec failed") }
+func (c *startErrorCmd) Clone() ProcessCmd { return c }
+
+func TestPtpProcessCountsOnlySuccessfulCrashRecovery(t *testing.T) {
+	ch := make(chan event.Event, 8)
+	p := newTestPtpProcess(nil, ch)
+	p.configName = "ptp4l.restart-test.config"
+	counter := processRestartCounter(p.Name(), p.ConfigName())
+	t.Cleanup(func() {
+		stopAndWait(p)
+		ProcessRestartCount.DeleteLabelValues(p.Name(), NodeName, p.ConfigName())
+	})
+	start := func(cmd ProcessCmd, status int64) {
+		t.Helper()
+		p.Wait()
+		p.cmd = cmd
+		require.NoError(t, p.Start(t.Context()))
+		waitProcessStatus(t, ch, status)
+	}
+	failed := &startErrorCmd{NewMockCmd()}
+
+	start(failed, PtpProcessDown)
+	start(NewMockCmd(), PtpProcessUp)
+	assert.Zero(t, testutil.ToFloat64(counter), "first successful launch is not a restart")
+
+	require.NoError(t, p.Stop())
+	waitProcessStatus(t, ch, PtpProcessDown)
+	start(failed, PtpProcessDown)
+	start(NewMockCmd(), PtpProcessUp)
+	assert.Zero(t, testutil.ToFloat64(counter), "planned stop/start is not a crash recovery")
+
+	require.NoError(t, p.cmd.Signal(syscall.SIGTERM))
+	waitProcessStatus(t, ch, PtpProcessDown)
+	start(failed, PtpProcessDown)
+	assert.Zero(t, testutil.ToFloat64(counter), "failed recovery does not count")
+	start(NewMockCmd(), PtpProcessUp)
+	assert.Equal(t, float64(1), testutil.ToFloat64(counter))
+}
+
+func TestPtpProcessRetiredRecoveryDoesNotCount(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	events := make(chan event.Event, 4)
+	p := newTestPtpProcess(NewMockCmd(), events)
+	p.configName = "ptp4l.retired-recovery.config"
+	p.profileGeneration = &event.ProfileGeneration{GenerationID: 1, Context: ctx}
+	counter := processRestartCounter(p.Name(), p.ConfigName())
+	t.Cleanup(func() { ProcessRestartCount.DeleteLabelValues(p.Name(), NodeName, p.ConfigName()) })
+
+	require.NoError(t, p.Start(ctx))
+	waitProcessStatus(t, events, PtpProcessUp)
+	require.NoError(t, p.cmd.Signal(syscall.SIGTERM))
+	waitProcessStatus(t, events, PtpProcessDown)
+	p.Wait()
+
+	cmd := newBlockingStartCmd()
+	p.cmd = cmd
+	require.NoError(t, p.Start(ctx))
+	<-cmd.startCalled
+	cancel()
+	close(cmd.startRelease)
+	stopAndWait(p)
+	assert.Zero(t, testutil.ToFloat64(counter))
+}
+
 // TestPtpProcessStopDeadPreservesStop ensures cleanup cannot undo an explicit stop.
 func TestPtpProcessStopDeadPreservesStop(t *testing.T) {
 	p := newTestPtpProcess(NewMockCmd(), nil)
@@ -392,12 +462,25 @@ func TestPtpProcessStopCreatedNoop(t *testing.T) {
 
 func TestGpsdStartStopRestart(t *testing.T) {
 	ch := make(chan event.Event, 8)
-	g := NewTestGpsdProcess("", "", "", ch, NewMockCmd())
+	const cfgName = "ts2phc.gpsd-test.config"
+	g := NewTestGpsdProcess("", "", "["+cfgName+"]", ch, NewMockCmd())
+	g.processConfig.ConfigName = cfgName
+	counter := processRestartCounter(g.Name(), g.ConfigName())
+	t.Cleanup(func() {
+		stopAndWait(g)
+		ProcessRestartCount.DeleteLabelValues(g.Name(), NodeName, g.ConfigName())
+	})
 	g.setState(process.Dead)
 
 	require.NoError(t, g.Start(context.Background()))
 	waitProcessState(t, g, process.Running)
 	waitProcessStatus(t, ch, PtpProcessUp)
+	assert.Zero(t, testutil.ToFloat64(counter))
+	require.NoError(t, g.cmd.Signal(syscall.SIGTERM))
+	waitProcessStatus(t, ch, PtpProcessDown)
+	require.NoError(t, g.Start(context.Background()))
+	waitProcessStatus(t, ch, PtpProcessUp)
+	assert.Equal(t, float64(1), testutil.ToFloat64(counter))
 
 	firstStopCh := g.stopCh
 	require.NoError(t, g.Stop())
@@ -406,6 +489,8 @@ func TestGpsdStartStopRestart(t *testing.T) {
 
 	require.NoError(t, g.Start(context.Background()))
 	waitProcessState(t, g, process.Running)
+	waitProcessStatus(t, ch, PtpProcessUp)
+	assert.Equal(t, float64(1), testutil.ToFloat64(counter), "planned stop/start is not a crash recovery")
 	assert.NotEqual(t, firstStopCh, g.stopCh)
 	select {
 	case <-g.stopCh:
@@ -414,6 +499,33 @@ func TestGpsdStartStopRestart(t *testing.T) {
 	}
 	require.NoError(t, g.Stop())
 	waitProcessState(t, g, process.Stopped)
+}
+
+func TestGpspipeCountsCrashRecovery(t *testing.T) {
+	const cfgName = "ts2phc.gpspipe-test.config"
+	ch := make(chan event.Event, 8)
+	gp := NewTestGpsPipeProcess("["+cfgName+"]", ch, NewMockCmd(), filepath.Join(t.TempDir(), "gpspipe"), cfgName)
+	counter := processRestartCounter(gp.Name(), gp.ConfigName())
+	t.Cleanup(func() {
+		stopAndWait(gp)
+		ProcessRestartCount.DeleteLabelValues(gp.Name(), NodeName, gp.ConfigName())
+	})
+
+	require.NoError(t, gp.Start(t.Context()))
+	waitProcessStatus(t, ch, PtpProcessUp)
+	assert.Zero(t, testutil.ToFloat64(counter))
+	require.NoError(t, gp.cmd.Signal(syscall.SIGTERM))
+	waitProcessStatus(t, ch, PtpProcessDown)
+	require.NoError(t, gp.Start(t.Context()))
+	waitProcessStatus(t, ch, PtpProcessUp)
+	assert.Equal(t, float64(1), testutil.ToFloat64(counter))
+
+	require.NoError(t, gp.cmd.Signal(syscall.SIGTERM))
+	waitProcessStatus(t, ch, PtpProcessDown)
+	require.NoError(t, gp.Stop())
+	require.NoError(t, gp.Start(t.Context()))
+	waitProcessStatus(t, ch, PtpProcessUp)
+	assert.Equal(t, float64(1), testutil.ToFloat64(counter), "stop after a crash makes the next start intentional")
 }
 
 func TestGpsdStopBlocksRestartUntilMonitorExits(t *testing.T) {
