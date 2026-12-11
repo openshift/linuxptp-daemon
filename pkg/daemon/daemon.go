@@ -1432,18 +1432,48 @@ func (dn *Daemon) setupDPLL(nodeProfile *ptpv1.PtpProfile, clockType event.Clock
 		}
 	}
 
-	var clockID uint64
 	phaseOffsetPinFilter := map[string]string{}
-	// For T-BC mode with hardwareconfig, derive interfaces from hardwareconfig structure
-	// instead of analyzing ts2phc configuration file
+	hardwareConfigInUse := nodeProfile.Name != nil && dn.hardwareConfigManager != nil &&
+		dn.hardwareConfigManager.ReadyHardwareConfigForProfile(*nodeProfile.Name)
+	if !hardwareConfigInUse {
+		for key, value := range nodeProfile.PtpSettings {
+			parsed, parseErr := strconv.ParseUint(value, 10, 64)
+			if parseErr != nil {
+				continue
+			}
+			switch key {
+			case dpll.LocalMaxHoldoverOffSetStr:
+				localMaxHoldoverOffSet = parsed
+			case dpll.LocalHoldoverTimeoutStr:
+				localHoldoverTimeout = parsed
+			case dpll.MaxInSpecOffsetStr:
+				maxInSpecOffset = parsed
+			}
+		}
+	}
+
 	var interfacesToUse config.IFaces
-	if profileClockType(nodeProfile) == TBC && dn.hardwareConfigManager.ReadyHardwareConfigForProfile(*nodeProfile.Name) {
-		interfacesToUse = dn.getInterfacesFromHardwareConfig(nodeProfile)
-		if len(interfacesToUse) > 0 {
-			glog.Infof("Using interfaces from hardwareconfig for T-BC profile %s: %v", *nodeProfile.Name, interfacesToUse)
+	var hardwareConfigIfaces config.IFaces
+	if hardwareConfigInUse {
+		hardwareConfigIfaces = dn.getInterfacesFromHardwareConfig(nodeProfile)
+		if profileClockType(nodeProfile) == TBC {
+			interfacesToUse = hardwareConfigIfaces
 		} else {
-			glog.Warningf("Failed to derive interfaces from hardwareconfig for T-BC profile %s, falling back to ts2phc config", *nodeProfile.Name)
-			interfacesToUse = dprocess.ifaces
+			// Keep ts2phc's source classification, but only monitor PHCs described
+			// by HardwareConfig. Interface names may differ while referring to the
+			// same PHC.
+			for _, iface := range dprocess.ifaces {
+				if _, configured := hardwareConfigInterfaceForTs2Phc(iface, hardwareConfigIfaces); configured {
+					interfacesToUse = append(interfacesToUse, iface)
+				} else {
+					glog.Warningf("Skipping DPLL interface %s because its PHC is not configured by HardwareConfig", iface.Name)
+				}
+			}
+		}
+		if len(interfacesToUse) > 0 {
+			glog.Infof("Using interfaces from HardwareConfig for profile %s: %v", *nodeProfile.Name, interfacesToUse)
+		} else {
+			glog.Warningf("Failed to derive DPLL interfaces from HardwareConfig for profile %s; no DPLL devices will be initialized", *nodeProfile.Name)
 		}
 	} else {
 		interfacesToUse = dprocess.ifaces
@@ -1454,11 +1484,29 @@ func (dn *Daemon) setupDPLL(nodeProfile *ptpv1.PtpProfile, clockType event.Clock
 		if iface.Source == event.GNSS || iface.Source == event.PPS ||
 			(iface.Source == event.PTP4l && profileClockType(nodeProfile) == TBC) {
 			if nodeProfile.PtpSettings[dpll.PtpSettingsDpllIgnoreKey(iface.Name)] == "true" {
-				glog.Infof("Init dpll: Skipping dpll for %s", iface.Name)
+				glog.Warningf("Skipping DPLL for %s because it is explicitly ignored", iface.Name)
 				continue
 			}
 
-			flags = 0 // Default to 0 = no flags set
+			flags = dpll.Flag(0)
+			clockIDInterfaceName := iface.Name
+			if hardwareConfigInUse && profileClockType(nodeProfile) != TBC {
+				hwIface, configured := hardwareConfigInterfaceForTs2Phc(iface, hardwareConfigIfaces)
+				if !configured {
+					glog.Warningf("Skipping DPLL interface %s because its PHC is not configured by HardwareConfig", iface.Name)
+					continue
+				}
+				clockIDInterfaceName = hwIface.Name
+			}
+			clockID, clockIDErr := dpllClockIDForInterface(nodeProfile.PtpSettings, clockIDInterfaceName)
+			if clockIDErr != nil {
+				glog.Warningf("Skipping DPLL interface %s: %v; DPLL will not be monitored", iface.Name, clockIDErr)
+				continue
+			}
+
+			deviceLocalMaxHoldoverOffSet := localMaxHoldoverOffSet
+			deviceLocalHoldoverTimeout := localHoldoverTimeout
+			deviceMaxInSpecOffset := maxInSpecOffset
 
 			glog.Info("Init dpll: ptp settings ", (*nodeProfile).PtpSettings)
 			for k, v := range (*nodeProfile).PtpSettings {
@@ -1470,80 +1518,65 @@ func (dn *Daemon) setupDPLL(nodeProfile *ptpv1.PtpProfile, clockType event.Clock
 					glog.Infof("dpll phase offset filter property: %s[%s]=%s", iface.Name, property, v)
 					continue
 				}
-				var i uint64
-				i, err = strconv.ParseUint(v, 10, 64)
-				if err != nil {
+				if hardwareConfigInUse {
 					continue
 				}
-				if k == dpll.LocalMaxHoldoverOffSetStr {
-					localMaxHoldoverOffSet = i
-				}
-				if k == dpll.LocalHoldoverTimeoutStr {
-					localHoldoverTimeout = i
-				}
-				if k == dpll.MaxInSpecOffsetStr {
-					maxInSpecOffset = i
-				}
-				if k == fmt.Sprintf("%s[%s]", dpll.ClockIdStr, iface.Name) {
-					clockID = i
+				i, parseErr := strconv.ParseUint(v, 10, 64)
+				if parseErr != nil {
+					continue
 				}
 				if k == dpll.PtpSettingsDpllFlagsKey(iface.Name) {
 					flags = dpll.Flag(i)
 				}
 			}
 
-			// Try to get holdover parameters from HardwareConfig (new system)
-			// This takes precedence over plugin-provided values for better declarative configuration
 			profileName := ""
 			if nodeProfile.Name != nil {
 				profileName = *nodeProfile.Name
 			}
-			holdoverParams := dn.getHoldoverParameters(profileName, clockID)
-			if holdoverParams != nil {
-				// HardwareConfig provides holdover parameters - use them
-				maxInSpecOffset = holdoverParams.MaxInSpecOffset
-				localMaxHoldoverOffSet = holdoverParams.LocalMaxHoldoverOffset
-				localHoldoverTimeout = holdoverParams.LocalHoldoverTimeout
-				glog.Infof("Using holdover parameters from HardwareConfig for clock %#x: MaxInSpec=%dns, LocalMaxOffset=%dns, Timeout=%ds",
-					clockID, maxInSpecOffset, localMaxHoldoverOffSet, localHoldoverTimeout)
+			if hardwareConfigInUse {
+				if holdoverParams := dn.getHoldoverParameters(profileName, clockID); holdoverParams != nil {
+					deviceMaxInSpecOffset = holdoverParams.MaxInSpecOffset
+					deviceLocalMaxHoldoverOffSet = holdoverParams.LocalMaxHoldoverOffset
+					deviceLocalHoldoverTimeout = holdoverParams.LocalHoldoverTimeout
+					glog.Infof("Using holdover parameters from HardwareConfig for clock %#x: MaxInSpec=%dns, LocalMaxOffset=%dns, Timeout=%ds",
+						clockID, deviceMaxInSpecOffset, deviceLocalMaxHoldoverOffSet, deviceLocalHoldoverTimeout)
+				} else {
+					glog.Infof("HardwareConfig has no holdover parameters for clock %#x; using DPLL defaults", clockID)
+				}
+				if hwFlags := dn.getDPLLFlags(profileName, clockID); hwFlags != nil {
+					flags = *hwFlags
+					glog.Infof("Using DPLL flags from HardwareConfig for clock %#x: %d", clockID, flags)
+				}
 			} else {
-				// Fall back to plugin/profile settings (backward compatibility)
 				glog.Infof("Using holdover parameters from profile/plugin for clock %#x: MaxInSpec=%dns, LocalMaxOffset=%dns, Timeout=%ds",
-					clockID, maxInSpecOffset, localMaxHoldoverOffSet, localHoldoverTimeout)
-			}
-
-			// Try to get DPLL flags from HardwareConfig (new system)
-			// This takes precedence over plugin-provided values
-			hwFlags := dn.getDPLLFlags(profileName, clockID)
-			if hwFlags != nil {
-				flags = *hwFlags
-				glog.Infof("Using DPLL flags from HardwareConfig for clock %#x: %d", clockID, flags)
+					clockID, deviceMaxInSpecOffset, deviceLocalMaxHoldoverOffSet, deviceLocalHoldoverTimeout)
 			}
 
 			// Hardware-slaved DPLLs (e.g. E830 CF cards, identified by
 			// FlagOnlyPhaseStatus) never perform holdover
 			if flags&dpll.FlagOnlyPhaseStatus == dpll.FlagOnlyPhaseStatus {
-				localMaxHoldoverOffSet = 0
-				localHoldoverTimeout = 1 //do not divide by zero in case it is ever used
-				maxInSpecOffset = 0
+				deviceLocalMaxHoldoverOffSet = 0
+				deviceLocalHoldoverTimeout = 1 // avoid divide-by-zero if used
+				deviceMaxInSpecOffset = 0
 				glog.Infof("Resetting holdover parameters for %s (FlagOnlyPhaseStatus): not applicable for hardware-slaved DPLLs", iface.Name)
 			}
 
 			eventSource = []event.EventSource{iface.Source}
 			// pass array of ifaces which has source + clockId -
 			// here we have multiple dpll objects identified by clock id
-			// depends on will be either PPS or  GNSS,
+			// depends on will be either PPS or GNSS,
 			// ONLY the one with GNSS dependency will go to HOLDOVER
-			dpllDaemon := dpll.NewDpll(clockID, localMaxHoldoverOffSet, localHoldoverTimeout,
-				maxInSpecOffset, iface.Name, eventSource, dpll.NONE, dn.GetPhaseOffsetPinFilter(nodeProfile),
+			dpllDaemon := dpll.NewDpll(clockID, deviceLocalMaxHoldoverOffSet, deviceLocalHoldoverTimeout,
+				deviceMaxInSpecOffset, iface.Name, eventSource, dpll.NONE, dn.GetPhaseOffsetPinFilter(nodeProfile),
 				// Used only in T-BC in-sync condition:
 				inSyncConditionTh, inSyncConditionTimes, flags,
 				processConfigFor(dprocess, clockType, dn.processManager.eventsIn), nodeProfile)
 			glog.Infof("depending on %s", dpllDaemon.DependsOn())
 			updateTBCDPLLThresholdMetrics(Threshold, NodeName, nodeProfile, iface, flags, tbcDPLLThresholds{
 				inSyncThreshold: inSyncConditionTh, inSyncSamples: inSyncConditionTimes,
-				maxInSpecOffset: maxInSpecOffset, localMaxHoldoverOffset: localMaxHoldoverOffSet,
-				localHoldoverTimeout: localHoldoverTimeout,
+				maxInSpecOffset: deviceMaxInSpecOffset, localMaxHoldoverOffset: deviceLocalMaxHoldoverOffSet,
+				localHoldoverTimeout: deviceLocalHoldoverTimeout,
 			})
 			// Set hardwareconfig handler if hardwareconfig manager is available
 			dpllDaemon.SetHardwareConfigHandler(func(devices []*dpllnl.DoDeviceGetReply) error {
@@ -1553,6 +1586,49 @@ func (dn *Daemon) setupDPLL(nodeProfile *ptpv1.PtpProfile, clockType event.Clock
 		}
 	}
 	return nil
+}
+
+func hardwareConfigInterfaceForTs2Phc(ts2phcIface config.Iface, hardwareConfigIfaces config.IFaces) (config.Iface, bool) {
+	tsPhcID := ts2phcIface.PhcId
+	if tsPhcID == "" {
+		tsPhcID = ptpnetwork.GetPhcId(ts2phcIface.Name)
+	}
+
+	for _, hwIface := range hardwareConfigIfaces {
+		hwPhcID := hwIface.PhcId
+		if hwPhcID == "" {
+			hwPhcID = ptpnetwork.GetPhcId(hwIface.Name)
+		}
+		if tsPhcID != "" && hwPhcID != "" {
+			if tsPhcID == hwPhcID {
+				return hwIface, true
+			}
+			continue
+		}
+
+		// If PHC identity cannot be obtained, preserve exact-name matching rather
+		// than matching interfaces by an unknown identity.
+		if hwIface.Name == ts2phcIface.Name {
+			return hwIface, true
+		}
+	}
+	return config.Iface{}, false
+}
+
+func dpllClockIDForInterface(ptpSettings map[string]string, iface string) (uint64, error) {
+	key := fmt.Sprintf("%s[%s]", dpll.ClockIdStr, iface)
+	value, found := ptpSettings[key]
+	if !found || strings.TrimSpace(value) == "" {
+		return 0, fmt.Errorf("clock ID setting %q is missing or empty", key)
+	}
+
+	clockID, err := strconv.ParseUint(strings.TrimSpace(value), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid clock ID %q for interface %s: %w", value, iface, err)
+	}
+	// Clock ID 0 is valid for netdevsim; CNF-30744 tracks replacing it with a
+	// non-zero ID in the simulator.
+	return clockID, nil
 }
 
 // GetPhaseOffsetPinFilter returns a map of phase offset pin filters from the node profile.
