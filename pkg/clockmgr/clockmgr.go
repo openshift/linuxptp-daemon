@@ -423,7 +423,31 @@ func (m *ClockManager) emitOSClockState() event.PTPState {
 		IFace:  m.osClock.IFace,
 		Values: ipc.StateValue{State: event.PtpStateToIPCState(derived), Offset: m.osClock.Offset},
 	})
+	// Under HA, mirror the authoritative composite/E3 state to the
+	// clock_state{process="phc2sys",iface="CLOCK_REALTIME"} gauge. On dual-down
+	// phc2sys stops logging CLOCK_REALTIME samples, so the log parser (its only
+	// other writer) goes silent and the gauge would keep its last value; the
+	// ptp4l fault path updates only the offset, never the state. Making clockmgr
+	// the single owner of this series for HA keeps the gauge in step with the
+	// os_clock_state IPC. This assumes a single phc2sys disciplines CLOCK_REALTIME
+	// (the HA topology); a coexisting non-HA phc2sys profile is unsupported, as it
+	// would write the same series from the log parser. The log parser excludes the
+	// HA (SysClock) phc2sys to avoid a second writer; see processParsedMetrics.
+	if m.hasHAClock() {
+		m.updateClockStateMetrics(derived, event.Phc2SysProcessName, parserconstants.ClockRealTime)
+	}
 	return derived
+}
+
+// hasHAClock reports whether any registered clock is an HA composite. Assumes
+// clockManagementMu is held.
+func (m *ClockManager) hasHAClock() bool {
+	for _, clk := range m.clocks {
+		if clk.ClockType() == event.HA {
+			return true
+		}
+	}
+	return false
 }
 
 // ProcessEvents loops until
