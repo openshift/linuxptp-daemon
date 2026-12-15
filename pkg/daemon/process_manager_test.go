@@ -603,6 +603,36 @@ func TestProcessStatusEventsUpdateMetrics(t *testing.T) {
 	assert.Zero(t, testutil.ToFloat64(restarts))
 }
 
+func TestStopAllProcessesRemovesStatusMetrics(t *testing.T) {
+	const ptpConfig = "ptp4l.999.config"
+	pm := &ProcessManager{process: []process.Process{
+		&ptpProcess{ExecProcess: ExecProcess{name: event.Ptp4lProcessName, configName: ptpConfig}},
+		&PMCProcess{configFileName: ptpConfig},
+		&chronydProcess{ptpProcess: &ptpProcess{ExecProcess: ExecProcess{
+			name: event.ChronydProcessName, configName: "chronyd.999.config",
+		}}},
+	}}
+
+	for _, p := range pm.process {
+		name, cfg := p.Name(), p.ConfigName()
+		t.Cleanup(func() {
+			ProcessStatus.DeleteLabelValues(name, NodeName, cfg)
+			ProcessRestartCount.DeleteLabelValues(name, NodeName, cfg)
+		})
+		pm.dispatchEvent(t.Context(), event.ProcessStatusEvent(event.EventSource(name), cfg, event.OC, "", PtpProcessUp))
+		require.Equal(t, float64(PtpProcessUp), testutil.ToFloat64(ProcessStatus.WithLabelValues(name, NodeName, cfg)), "%s[%s]", name, cfg)
+		processRestartCounter(name, cfg).Inc()
+	}
+
+	pm.stopAllProcesses()
+
+	for _, p := range pm.process {
+		name, cfg := p.Name(), p.ConfigName()
+		assert.False(t, ProcessStatus.DeleteLabelValues(name, NodeName, cfg), "%s[%s] status gauge should be gone", name, cfg)
+		assert.Equal(t, float64(1), testutil.ToFloat64(processRestartCounter(name, cfg)), "%s[%s] restart count should be retained", name, cfg)
+	}
+}
+
 func TestForwardEvents_ProcessStatusDownStoppedNoRestart(t *testing.T) {
 	ct := NewCondiitonsTester(t, event.OC, ptp4lConfig)
 	stub := ct.AddProcess(&stubProcess{name: string(event.PTP4l), state: process.Stopped})
