@@ -421,15 +421,17 @@ func (pm *ProcessManager) stopAllProcesses() {
 	stops.Wait()
 
 	for _, p := range pm.process {
-		if p, ok := p.(*ptpProcess); ok {
-			p.hasCollectedMetrics = false
+		if ptp, ok := p.(*ptpProcess); ok {
+			ptp.hasCollectedMetrics = false
 
 			// Cleanup metrics
-			deleteMetrics(p.ifaces, p.haProfile, p.name, p.configName, p.messageTag)
+			deleteMetrics(ptp.ifaces, ptp.haProfile, ptp.name, ptp.configName, ptp.messageTag)
 
-			if p.name == event.Synce4lProcessName && p.syncERelations != nil {
-				deleteSyncEMetrics(p.name, p.configName, p.syncERelations)
+			if ptp.name == event.Synce4lProcessName && ptp.syncERelations != nil {
+				deleteSyncEMetrics(ptp.name, ptp.configName, ptp.syncERelations)
 			}
+		} else {
+			deleteProcessStatusMetrics(p.ConfigName(), p.Name())
 		}
 	}
 }

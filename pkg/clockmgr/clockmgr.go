@@ -352,9 +352,28 @@ func (m *ClockManager) GetClock(cfgName string) clock.Clock {
 	return m.clocks[cfgName]
 }
 
+// aliasIPCInterface maps kernel interface names to the PHC alias used by the
+// event API. Ports of one NIC share a PHC, so consumers expect one clock
+// resource per PHC instead of one per port.
+func aliasIPCInterface(msgType, iface string) string {
+	if iface == "" || iface == parserconstants.ClockRealTime {
+		return iface
+	}
+	switch msgType {
+	// SyncE clock quality is tracked per port, so its event keeps the kernel
+	// name; aliasing it would collapse two ports of the same PHC into one
+	// series and the last update would overwrite the other port's value.
+	case ipc.TypeClockClass, ipc.TypePTPState, ipc.TypeGNSSState, ipc.TypeSyncEState:
+		return alias.GetAlias(iface)
+	default:
+		return iface
+	}
+}
+
 // sendIPC sends an IPC message
 func (m *ClockManager) sendIPC(msg ipc.Message) {
 	if m.ipcCache != nil {
+		msg.IFace = aliasIPCInterface(msg.Type, msg.IFace)
 		m.ipcCache.Send(msg)
 	}
 }

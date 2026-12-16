@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/auth"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/ipc"
 	"github.com/redhat-cne/sdk-go/pkg/event"
 	"github.com/redhat-cne/sdk-go/pkg/event/ptp"
@@ -173,8 +174,9 @@ func setDataValue(e *event.Event, dv event.DataValue) bool {
 
 // CloudEventProxy connects PubSub, EventCache, and the REST API.
 type CloudEventProxy struct {
-	cache  *EventCache
-	pubSub *PubSub
+	Security *auth.Security
+	cache    *EventCache
+	pubSub   *PubSub
 	// baseURL is the externally reachable root of this API server (scheme://host:port, no path).
 	// It is fixed at startup and used to build the mandatory O-RAN "UriLocation" field, which must
 	// be a stable, server-determined address rather than one derived from a client request.
@@ -228,19 +230,26 @@ func (l *CloudEventProxy) handleIncomingEvents(r io.Reader) {
 
 // Handler returns the HTTP handler for the CloudEvent REST API.
 func (l *CloudEventProxy) Handler() http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc(apiBase+"health", func(w http.ResponseWriter, _ *http.Request) {
+	protectedMux := http.NewServeMux()
+	externalMux := http.NewServeMux()
+	externalMux.HandleFunc(apiBase+"health", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			writeProblem(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("OK"))
 	})
 	if l.pubSub != nil {
 		subPattern := apiBase + subscriptionsPath
-		mux.HandleFunc(subPattern, l.subscriptionHandler)
-		mux.HandleFunc(subPattern+"/", l.subscriptionHandler)
+		protectedMux.HandleFunc(subPattern, l.subscriptionHandler)
+		protectedMux.HandleFunc(subPattern+"/", l.subscriptionHandler)
 	}
-	mux.HandleFunc(apiBase+publishersPath, l.publishersHandler)
-	mux.HandleFunc(apiBase, l.currentStateHandler)
-	return mux
+	protectedMux.HandleFunc(apiBase+publishersPath, l.publishersHandler)
+	protectedMux.HandleFunc(apiBase, l.currentStateHandler)
+	externalMux.Handle("/", l.Security.Protect(protectedMux))
+	return externalMux
 }
 
 // AcceptDaemonConnections wait for a new connection on the listener and handles new events
@@ -282,13 +291,22 @@ func (l *CloudEventProxy) ListenAndServe(ctx context.Context, port int, certFile
 		ReadHeaderTimeout: 5 * time.Second,
 		Handler:           l.Handler(),
 	}
+	useTLS := certFile != "" && keyFile != ""
+	if l.Security != nil && l.Security.TLS != nil {
+		server.TLSConfig = l.Security.TLS
+		certFile, keyFile = "", ""
+		useTLS = true
+		reloadCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		go l.Security.WatchTLSReload(reloadCtx)
+	}
 	go func() {
 		<-ctx.Done()
 		if err := server.Shutdown(context.Background()); err != nil {
 			glog.Errorf("API server shutdown error: %v", err)
 		}
 	}()
-	if certFile != "" && keyFile != "" {
+	if useTLS {
 		glog.Infof("API server listening on :%d (TLS)", port)
 		if err := server.ListenAndServeTLS(certFile, keyFile); err != nil && err != http.ErrServerClosed {
 			return err
