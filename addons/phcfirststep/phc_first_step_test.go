@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,14 +20,13 @@ const (
 	testInterface0 = "eth0"
 	testInterface1 = "eth1"
 	testPHC0       = "/dev/ptp0"
-	testPHC1       = "/dev/ptp1"
 	testE825Device = "eno8703"
 )
 
 // TestNew covers successful registration under the plugin name and rejection of another name.
 func TestNew(t *testing.T) {
 	got, data := New(pluginName)
-	if got == nil || data == nil || got.Name != pluginName || got.OnPTPConfigChange == nil {
+	if got == nil || data == nil || got.Name != pluginName || !got.RunsWithHardwareConfig || got.OnPTPConfigChange == nil {
 		t.Fatalf("unexpected plugin registration: plugin=%+v data=%v", got, data)
 	}
 	if otherPlugin, otherData := New("other"); otherPlugin != nil || otherData != nil {
@@ -69,77 +69,49 @@ func TestTimeReceiverInterfaces(t *testing.T) {
 	}
 }
 
-// TestValidateE825PHC covers direct and aliased device matches, missing e825 configuration,
-// and e825 devices exposing a different PHC.
-func TestValidateE825PHC(t *testing.T) {
-	old := phcIDForIface
-	t.Cleanup(func() { phcIDForIface = old })
-	tests := []struct {
-		name    string
-		profile *ptpv1.PtpProfile
-		phcs    map[string]string
-		wantErr bool
-	}{
-		{
-			name:    "e825 device exposes the TR PHC",
-			profile: selectedProfile(t, "[eth0]\nmasterOnly 0\n", []string{testInterface0}),
-			phcs:    map[string]string{testInterface0: testPHC0},
-		},
-		{
-			name:    "different interface name exposes the same PHC",
-			profile: selectedProfile(t, "[eno8303]\nmasterOnly 0\n", []string{testE825Device}),
-			phcs:    map[string]string{"eno8303": testPHC0, testE825Device: testPHC0},
-		},
-		{
-			name:    "missing e825 configuration",
-			profile: profileWithPlugins("[eth0]\nmasterOnly 0\n", map[string]*apiextensions.JSON{pluginName: {Raw: []byte(`{}`)}}),
-			wantErr: true,
-		},
-		{
-			name:    "e825 devices expose another PHC",
-			profile: selectedProfile(t, "[eth0]\nmasterOnly 0\n", []string{testInterface1}),
-			phcs:    map[string]string{testInterface0: testPHC0, testInterface1: testPHC1},
-			wantErr: true,
-		},
+// TestLeadingInterface covers the HardwareConfig-resolved leading interface and
+// the e825 device fallback.
+func TestLeadingInterface(t *testing.T) {
+	hardwareConfig := profileWithPlugins("[eth0]\nmasterOnly 0\n", map[string]*apiextensions.JSON{
+		pluginName: {Raw: []byte(`{}`)},
+	})
+	hardwareConfig.PtpSettings = map[string]string{"leadingInterface": "eno1"}
+	if got := leadingInterface(hardwareConfig); got != "eno1" {
+		t.Fatalf("leadingInterface() = %q, want %q", got, "eno1")
 	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			phcIDForIface = func(iface string) string { return test.phcs[iface] }
-			err := validateE825PHC(test.profile, testPHC0)
-			if (err != nil) != test.wantErr {
-				t.Fatalf("validateE825PHC() error = %v, wantErr %v", err, test.wantErr)
-			}
-		})
+
+	e825 := profileWithPlugins("[eth0]\nmasterOnly 0\n", map[string]*apiextensions.JSON{
+		pluginName: {Raw: []byte(`{}`)},
+		"e825":     {Raw: []byte(`{"devices":["eno8703","eno8704"]}`)},
+	})
+	if got := leadingInterface(e825); got != testE825Device {
+		t.Fatalf("leadingInterface() = %q, want %q", got, testE825Device)
 	}
 }
 
-// TestSharedPHC covers one or multiple interfaces on one PHC, unresolved PHCs, and mixed PHCs.
-func TestSharedPHC(t *testing.T) {
+func TestLeadingPHC(t *testing.T) {
 	old := phcIDForIface
 	t.Cleanup(func() { phcIDForIface = old })
-	tests := []struct {
-		name       string
-		devices    map[string]string
-		interfaces []string
-		want       string
-		wantErr    bool
-	}{
-		{name: "one interface", devices: map[string]string{testInterface0: testPHC0}, interfaces: []string{testInterface0}, want: testPHC0},
-		{name: "multiple interfaces share PHC", devices: map[string]string{testInterface0: testPHC0, testInterface1: testPHC0}, interfaces: []string{testInterface0, testInterface1}, want: testPHC0},
-		{name: "unresolved PHC", devices: map[string]string{testInterface0: ""}, interfaces: []string{testInterface0}, wantErr: true},
-		{name: "different PHCs", devices: map[string]string{testInterface0: testPHC0, testInterface1: testPHC1}, interfaces: []string{testInterface0, testInterface1}, wantErr: true},
+	phcIDForIface = func(iface string) string {
+		if iface == "eno1" {
+			return testPHC0
+		}
+		return ""
 	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			phcIDForIface = func(iface string) string { return test.devices[iface] }
-			got, err := sharedPHC(test.interfaces)
-			if (err != nil) != test.wantErr {
-				t.Fatalf("sharedPHC() error = %v, wantErr %v", err, test.wantErr)
-			}
-			if got != test.want {
-				t.Fatalf("sharedPHC() = %q, want %q", got, test.want)
-			}
-		})
+
+	profile := profileWithPlugins("[eth0]\nmasterOnly 0\n", map[string]*apiextensions.JSON{
+		pluginName: {Raw: []byte(`{}`)},
+	})
+	profile.PtpSettings = map[string]string{"leadingInterface": "eno1"}
+	if phc, err := leadingPHC(profile); err != nil || phc != testPHC0 {
+		t.Fatalf("leadingPHC() = (%q, %v), want (%q, nil)", phc, err, testPHC0)
+	}
+
+	missing := profileWithPlugins("[eth0]\nmasterOnly 0\n", map[string]*apiextensions.JSON{
+		pluginName: {Raw: []byte(`{}`)},
+	})
+	if _, err := leadingPHC(missing); err == nil {
+		t.Fatal("leadingPHC() accepted a profile with no leading interface")
 	}
 }
 
@@ -249,8 +221,9 @@ func TestReadPHCTimeNegativeValue(t *testing.T) {
 	}
 }
 
-// TestOnPTPConfigChangeValidationDoesNotRunCommands covers missing TR ports, e825 mismatch, unresolved PHC,
-// and multiple PHCs, confirming validation fails before external commands run.
+// TestOnPTPConfigChangeValidationDoesNotRunCommands covers missing TR ports,
+// unresolved PHCs, and multiple PHCs, confirming validation fails before
+// external commands run.
 func TestOnPTPConfigChangeValidationDoesNotRunCommands(t *testing.T) {
 	installFakeCommands(t, "#!/bin/sh\ntouch \"$COMMAND_MARKER\"\nexit 1\n", "#!/bin/sh\ntouch \"$COMMAND_MARKER\"\nexit 1\n")
 	marker := filepath.Join(t.TempDir(), "command-ran")
@@ -269,36 +242,22 @@ func TestOnPTPConfigChangeValidationDoesNotRunCommands(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name:    "e825 device exposes another PHC",
-			profile: selectedProfile(t, "[eth0]\nmasterOnly 0\n", []string{testInterface1}),
-			resolver: func(iface string) string {
-				if iface == testInterface0 {
-					return testPHC0
-				}
-				return testPHC1
-			},
-			wantErr: true,
-		},
-		{
-			name:     "unresolved PHC",
+			name:     "unresolved leading PHC",
 			profile:  selectedProfile(t, "[eth0]\nmasterOnly 0\n", []string{testInterface0}),
 			resolver: func(string) string { return "" },
 			wantErr:  true,
 		},
 		{
-			name:    "interfaces on different PHCs",
-			profile: selectedProfile(t, "[eth0]\nmasterOnly 0\n[eth1]\nmasterOnly 0\n", []string{testInterface0, testInterface1}),
-			resolver: func(iface string) string {
-				if iface == testInterface0 {
-					return testPHC0
-				}
-				return testPHC1
-			},
+			name: "no leading interface",
+			profile: profileWithPlugins("[eth0]\nmasterOnly 0\n", map[string]*apiextensions.JSON{
+				pluginName: {Raw: []byte(`{}`)},
+			}),
 			wantErr: true,
 		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
+			_ = os.Remove(marker)
 			phcIDForIface = test.resolver
 			if test.resolver == nil {
 				phcIDForIface = func(string) string { return testPHC0 }
@@ -314,22 +273,27 @@ func TestOnPTPConfigChangeValidationDoesNotRunCommands(t *testing.T) {
 	}
 }
 
-// TestOnPTPConfigChangeMeasuresAndSetsSharedPHC covers zero-delay filtering, single-sample selection,
-// corrected-time calculation, shared-PHC selection, and waiting for phc_ctl set to finish.
-func TestOnPTPConfigChangeMeasuresAndSetsSharedPHC(t *testing.T) {
-	var samples strings.Builder
-	samples.WriteString("printf 'ptp4l: master offset 999 s0 freq +0 path delay 0\\n'\n")
-	samples.WriteString("i=1\nwhile [ \"$i\" -le 16 ]; do\n")
-	samples.WriteString("  printf 'ptp4l: master offset %s s0 freq +0 path delay 80\\n' \"$i\"\n")
-	samples.WriteString("  i=$((i + 1))\ndone\n")
-	samples.WriteString("printf 'ptp4l: master offset 100000 s0 freq +0 path delay 80\\n'\n")
+// TestOnPTPConfigChangeMeasuresAndSetsPHC covers single-sample selection, correction direction,
+// leading-interface PHC selection, readback verification, and waiting for phc_ctl set to finish.
+func TestOnPTPConfigChangeMeasuresAndSetsPHC(t *testing.T) {
+	ptp4l := "#!/bin/sh\n" +
+		"if [ -f \"$PTP_RUN_COUNT\" ]; then read count < \"$PTP_RUN_COUNT\"; else count=0; fi\n" +
+		"count=$((count + 1))\nprintf '%s\\n' \"$count\" > \"$PTP_RUN_COUNT\"\n" +
+		"if [ \"$count\" -eq 1 ]; then offset=-2000000000; else offset=0; fi\n" +
+		"printf 'ptp4l: master offset %s s0 freq +0 path delay 80\\n' \"$offset\"\n"
+	phcTimeFile := filepath.Join(t.TempDir(), "phc-time")
+	if err := os.WriteFile(phcTimeFile, []byte("100.000000000\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	phcCtl := "#!/bin/sh\n[ \"$2\" = -- ] || exit 2\ncase \"$3\" in\n" +
-		"get) echo get >> \"$PHC_CTL_LOG\"; echo 'clock time is 100.000000000' ;;\n" +
-		"set) echo \"set $4\" >> \"$PHC_CTL_LOG\"; sleep 0.1; touch \"$PHC_SET_COMPLETE\" ;;\n" +
+		"get) echo get >> \"$PHC_CTL_LOG\"; read value < \"$PHC_TIME_FILE\"; echo \"clock time is $value\" ;;\n" +
+		"set) echo \"set $4\" >> \"$PHC_CTL_LOG\"; printf '%s\\n' \"$4\" > \"$PHC_TIME_FILE\"; sleep 0.1; touch \"$PHC_SET_COMPLETE\" ;;\n" +
 		"*) exit 2 ;;\nesac\n"
-	installFakeCommands(t, "#!/bin/sh\n"+samples.String(), phcCtl)
+	installFakeCommands(t, ptp4l, phcCtl)
 	log := filepath.Join(t.TempDir(), "phc-ctl.log")
 	complete := filepath.Join(t.TempDir(), "set-complete")
+	t.Setenv("PTP_RUN_COUNT", filepath.Join(t.TempDir(), "ptp4l-count"))
+	t.Setenv("PHC_TIME_FILE", phcTimeFile)
 	t.Setenv("PHC_CTL_LOG", log)
 	t.Setenv("PHC_SET_COMPLETE", complete)
 
@@ -353,11 +317,42 @@ func TestOnPTPConfigChangeMeasuresAndSetsSharedPHC(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read PHC command log: %v", err)
 	}
-	if want := "get\nset 99.999999999\n"; string(got) != want {
+	if want := "get\nset 102.000000000\nget\n"; string(got) != want {
 		t.Fatalf("PHC commands = %q, want %q", got, want)
 	}
 	if _, statErr := os.Stat(complete); statErr != nil {
 		t.Fatalf("callback returned before phc_ctl set completed: %v", statErr)
+	}
+}
+
+func TestCorrectedTimeUsesPTPOffsetSign(t *testing.T) {
+	tests := []struct {
+		name   string
+		offset int64
+		want   int64
+	}{
+		{name: "PHC behind master", offset: -2_000_000_000, want: 102_000_000_000},
+		{name: "PHC ahead of master", offset: 2_000_000_000, want: 98_000_000_000},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := correctedTime(100_000_000_000, test.offset)
+			if err != nil {
+				t.Fatalf("correctedTime() error: %v", err)
+			}
+			if got != test.want {
+				t.Fatalf("correctedTime() = %d, want %d", got, test.want)
+			}
+		})
+	}
+}
+
+func TestInt64DistanceHandlesExtremes(t *testing.T) {
+	if got, want := int64Distance(-5, 5), uint64(10); got != want {
+		t.Fatalf("int64Distance(-5, 5) = %d, want %d", got, want)
+	}
+	if got, want := int64Distance(math.MinInt64, math.MaxInt64), ^uint64(0); got != want {
+		t.Fatalf("int64Distance(MinInt64, MaxInt64) = %d, want %d", got, want)
 	}
 }
 
@@ -449,26 +444,49 @@ func TestMeasureOffsetUsesSingleValidSample(t *testing.T) {
 	}
 }
 
-func TestUpdatePHCRemeasuresAndAdjustsResidualOffset(t *testing.T) {
+func TestUpdatePHCVerifiesResidualAndAvoidsRepeatedStep(t *testing.T) {
 	tests := []struct {
 		name         string
 		secondOffset string
+		thirdOffset  string
 		wantLog      string
+		wantError    string
+		wantRuns     int
 	}{
 		{
-			name:         "adjust again above one second",
+			name:         "adjust improved residual above one second",
 			secondOffset: "1500000001",
-			wantLog:      "get\nset 98.000000000\nget\nset 96.499999999\n",
+			thirdOffset:  "0",
+			wantLog:      "get\nset 98.000000000\nget\nget\nset 96.499999999\nget\n",
+			wantRuns:     3,
 		},
 		{
-			name:         "adjust again below negative one second",
+			name:         "adjust improved negative residual",
 			secondOffset: "-1500000001",
-			wantLog:      "get\nset 98.000000000\nget\nset 99.500000001\n",
+			thirdOffset:  "0",
+			wantLog:      "get\nset 98.000000000\nget\nget\nset 99.500000001\nget\n",
+			wantRuns:     3,
 		},
 		{
-			name:         "do not adjust at one second",
+			name:         "stop at one second",
 			secondOffset: "1000000000",
-			wantLog:      "get\nset 98.000000000\n",
+			wantLog:      "get\nset 98.000000000\nget\n",
+			wantRuns:     2,
+		},
+		{
+			name:         "do not repeat an ineffective step",
+			secondOffset: "2000000000",
+			wantLog:      "get\nset 98.000000000\nget\n",
+			wantError:    "did not improve",
+			wantRuns:     2,
+		},
+		{
+			name:         "fail when residual remains after two steps",
+			secondOffset: "1500000001",
+			thirdOffset:  "1200000001",
+			wantLog:      "get\nset 98.000000000\nget\nget\nset 96.499999999\nget\n",
+			wantError:    "remains",
+			wantRuns:     3,
 		},
 	}
 	for _, test := range tests {
@@ -483,10 +501,12 @@ func TestUpdatePHCRemeasuresAndAdjustsResidualOffset(t *testing.T) {
 			ptp4l := "#!/bin/sh\n" +
 				"if [ -f \"$PTP_RUN_COUNT\" ]; then read count < \"$PTP_RUN_COUNT\"; else count=0; fi\n" +
 				"count=$((count + 1))\nprintf '%s\\n' \"$count\" > \"$PTP_RUN_COUNT\"\n" +
-				"if [ \"$count\" -eq 1 ]; then offset=2000000000; else offset=\"$PTP_SECOND_OFFSET\"; fi\n" +
-				"i=0\nwhile [ \"$i\" -lt 16 ]; do\n" +
-				"  printf 'master offset %s s0 freq +1 path delay 10\\n' \"$offset\"\n" +
-				"  i=$((i + 1))\ndone\n"
+				"case \"$count\" in\n" +
+				"1) offset=2000000000 ;;\n" +
+				"2) offset=\"$PTP_SECOND_OFFSET\" ;;\n" +
+				"*) offset=\"$PTP_THIRD_OFFSET\" ;;\n" +
+				"esac\n" +
+				"printf 'master offset %s s0 freq +1 path delay 10\\n' \"$offset\"\n"
 			phcCtl := "#!/bin/sh\ncase \"$3\" in\n" +
 				"get) echo get >> \"$PHC_CTL_LOG\"; read value < \"$PHC_TIME_FILE\"; echo \"clock time is $value\" ;;\n" +
 				"set) echo \"set $4\" >> \"$PHC_CTL_LOG\"; printf '%s\\n' \"$4\" > \"$PHC_TIME_FILE\" ;;\n" +
@@ -494,12 +514,17 @@ func TestUpdatePHCRemeasuresAndAdjustsResidualOffset(t *testing.T) {
 			installFakeCommands(t, ptp4l, phcCtl)
 			t.Setenv("PTP_RUN_COUNT", countFile)
 			t.Setenv("PTP_SECOND_OFFSET", test.secondOffset)
+			t.Setenv("PTP_THIRD_OFFSET", test.thirdOffset)
 			t.Setenv("PHC_TIME_FILE", phcTimeFile)
 			t.Setenv("PHC_CTL_LOG", phcLogFile)
 
 			profile := selectedProfile(t, "[eth0]\nmasterOnly 0\n", []string{testInterface0})
-			if err := updatePHC("test-profile", profile, []string{testInterface0}, testPHC0, 0); err != nil {
+			err := updatePHC("test-profile", profile, []string{testInterface0}, testPHC0, 0)
+			if test.wantError == "" && err != nil {
 				t.Fatalf("updatePHC() error: %v", err)
+			}
+			if test.wantError != "" && (err == nil || !strings.Contains(err.Error(), test.wantError)) {
+				t.Fatalf("updatePHC() error = %v, want substring %q", err, test.wantError)
 			}
 			got, err := os.ReadFile(phcLogFile)
 			if err != nil {
@@ -512,14 +537,14 @@ func TestUpdatePHCRemeasuresAndAdjustsResidualOffset(t *testing.T) {
 			if err != nil {
 				t.Fatalf("read ptp4l invocation count: %v", err)
 			}
-			if string(count) != "2\n" {
-				t.Fatalf("ptp4l invocation count = %q, want %q", count, "2\n")
+			if want := fmt.Sprintf("%d\n", test.wantRuns); string(count) != want {
+				t.Fatalf("ptp4l invocation count = %q, want %q", count, want)
 			}
 		})
 	}
 }
 
-// TestOnPTPConfigChangePHCCommandFailuresAndCompletion covers PHC get/set failures and success without read-back.
+// TestOnPTPConfigChangePHCCommandFailuresAndCompletion covers PHC get/set/readback failures and verified success.
 func TestOnPTPConfigChangePHCCommandFailuresAndCompletion(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -528,19 +553,37 @@ func TestOnPTPConfigChangePHCCommandFailuresAndCompletion(t *testing.T) {
 		wantLog    string
 	}{
 		{name: "get failure", phcFailure: "get", wantErr: true, wantLog: "get\n"},
-		{name: "set failure", phcFailure: "set", wantErr: true, wantLog: "get\nset 99.999999992\n"},
-		{name: "set success does not read back", wantLog: "get\nset 99.999999992\n"},
+		{name: "set failure", phcFailure: "set", wantErr: true, wantLog: "get\nset 102.000000000\n"},
+		{name: "readback failure", phcFailure: "readback", wantErr: true, wantLog: "get\nset 102.000000000\nget\n"},
+		{name: "readback mismatch", phcFailure: "mismatch", wantErr: true, wantLog: "get\nset 102.000000000\nget\n"},
+		{name: "set success is read back", wantLog: "get\nset 102.000000000\nget\n"},
 	}
-	var samples strings.Builder
-	samples.WriteString("i=1\nwhile [ \"$i\" -le 16 ]; do\n")
-	samples.WriteString("  printf 'master offset 8 s0 freq +0 path delay 10\\n'\n  i=$((i + 1))\ndone\n")
+	ptp4l := "#!/bin/sh\n" +
+		"if [ -f \"$PTP_RUN_COUNT\" ]; then read count < \"$PTP_RUN_COUNT\"; else count=0; fi\n" +
+		"count=$((count + 1))\nprintf '%s\\n' \"$count\" > \"$PTP_RUN_COUNT\"\n" +
+		"if [ \"$count\" -eq 1 ]; then offset=-2000000000; else offset=0; fi\n" +
+		"printf 'master offset %s s0 freq +0 path delay 10\\n' \"$offset\"\n"
 	phcCtl := "#!/bin/sh\n[ \"$2\" = -- ] || exit 2\ncase \"$3\" in\n" +
-		"get) echo get >> \"$PHC_CTL_LOG\"; if [ \"$PHC_FAIL\" = get ]; then exit 1; fi; echo 'clock time is 100.000000000' ;;\n" +
-		"set) echo \"set $4\" >> \"$PHC_CTL_LOG\"; if [ \"$PHC_FAIL\" = set ]; then exit 1; fi ;;\nesac\n"
+		"get) echo get >> \"$PHC_CTL_LOG\"; " +
+		"if [ -f \"$PHC_GET_COUNT\" ]; then read count < \"$PHC_GET_COUNT\"; else count=0; fi; " +
+		"count=$((count + 1)); printf '%s\\n' \"$count\" > \"$PHC_GET_COUNT\"; " +
+		"if [ \"$PHC_FAIL\" = get ] && [ \"$count\" -eq 1 ]; then exit 1; fi; " +
+		"if [ \"$PHC_FAIL\" = readback ] && [ \"$count\" -eq 2 ]; then exit 1; fi; " +
+		"read value < \"$PHC_TIME_FILE\"; echo \"clock time is $value\" ;;\n" +
+		"set) echo \"set $4\" >> \"$PHC_CTL_LOG\"; if [ \"$PHC_FAIL\" = set ]; then exit 1; fi; " +
+		"if [ \"$PHC_FAIL\" != mismatch ]; then printf '%s\\n' \"$4\" > \"$PHC_TIME_FILE\"; fi ;;\nesac\n"
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			installFakeCommands(t, "#!/bin/sh\n"+samples.String(), phcCtl)
+			installFakeCommands(t, ptp4l, phcCtl)
 			log := filepath.Join(t.TempDir(), "phc-ctl.log")
+			dir := t.TempDir()
+			phcTimeFile := filepath.Join(dir, "phc-time")
+			if err := os.WriteFile(phcTimeFile, []byte("100.000000000\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PTP_RUN_COUNT", filepath.Join(dir, "ptp4l-count"))
+			t.Setenv("PHC_GET_COUNT", filepath.Join(dir, "get-count"))
+			t.Setenv("PHC_TIME_FILE", phcTimeFile)
 			t.Setenv("PHC_CTL_LOG", log)
 			t.Setenv("PHC_FAIL", test.phcFailure)
 			old := phcIDForIface

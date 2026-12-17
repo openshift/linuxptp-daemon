@@ -62,11 +62,10 @@ func onPTPConfigChange(_ *interface{}, profile *ptpv1.PtpProfile) error {
 	if err != nil {
 		return logFailure(profile, err)
 	}
-	phc, err := sharedPHC(ifaces)
+	// ptp4l measures the time-receiver (upstream) ports, while phc_ctl operates
+	// on the PHC of the leading interface's NIC.
+	phc, err := leadingPHC(profile)
 	if err != nil {
-		return logFailure(profile, err)
-	}
-	if err = validateE825PHC(profile, phc); err != nil {
 		return logFailure(profile, err)
 	}
 	glog.Infof("phc-first-step resolved: profile=%s interfaces=%v PHC=%s", name, ifaces, phc)
@@ -109,47 +108,52 @@ func timeReceiverInterfaces(profile *ptpv1.PtpProfile) []string {
 	return interfaces
 }
 
-func validateE825PHC(profile *ptpv1.PtpProfile, trPHC string) error {
-	if profile == nil || profile.Plugins == nil {
-		return fmt.Errorf("profile has no e825 plugin configuration for TR PHC %s", trPHC)
+// leadingInterface returns the leading interface on the NIC whose PHC the
+// plugin sets. It is supplied by the e825 plugin via
+// PtpSettings["leadingInterface"] (falling back to the first configured e825
+// device) or resolved from HardwareConfig.
+func leadingInterface(profile *ptpv1.PtpProfile) string {
+	if profile == nil {
+		return ""
 	}
-	raw, ok := profile.Plugins["e825"]
-	if !ok || raw == nil {
-		return fmt.Errorf("profile e825 plugin configuration is required for TR PHC %s", trPHC)
+	if profile.PtpSettings != nil {
+		if leading := profile.PtpSettings["leadingInterface"]; leading != "" {
+			return leading
+		}
+	}
+	if devices := e825Devices(profile); len(devices) > 0 {
+		return devices[0]
+	}
+	return ""
+}
+
+func leadingPHC(profile *ptpv1.PtpProfile) (string, error) {
+	leading := leadingInterface(profile)
+	if leading == "" {
+		return "", fmt.Errorf("profile %s has no leading interface configured", profileName(profile))
+	}
+	phc := phcIDForIface(leading)
+	if phc == "" {
+		return "", fmt.Errorf("could not determine PHC device for leading interface %q", leading)
+	}
+	return phc, nil
+}
+
+func e825Devices(profile *ptpv1.PtpProfile) []string {
+	if profile == nil || profile.Plugins == nil {
+		return nil
+	}
+	raw := profile.Plugins["e825"]
+	if raw == nil || len(raw.Raw) == 0 {
+		return nil
 	}
 	var opts struct {
 		Devices []string `json:"devices"`
 	}
 	if err := json.Unmarshal(raw.Raw, &opts); err != nil {
-		return fmt.Errorf("decode e825 devices for profile %s: %w", profileName(profile), err)
+		return nil
 	}
-	for _, device := range opts.Devices {
-		if phcIDForIface(device) == trPHC {
-			return nil
-		}
-	}
-	return fmt.Errorf("no profile e825.devices entry exposes the TR PHC %s", trPHC)
-}
-
-func sharedPHC(interfaces []string) (string, error) {
-	var shared string
-	for _, iface := range interfaces {
-		phc := phcIDForIface(iface)
-		if phc == "" {
-			return "", fmt.Errorf("could not determine PHC device for TR interface %q", iface)
-		}
-		if shared == "" {
-			shared = phc
-			continue
-		}
-		if phc != shared {
-			return "", fmt.Errorf("TR interfaces resolve to different PHCs: %s and %s", shared, phc)
-		}
-	}
-	if shared == "" {
-		return "", fmt.Errorf("no TR interfaces provided for PHC discovery")
-	}
-	return shared, nil
+	return opts.Devices
 }
 
 func measurementTimeout(profile *ptpv1.PtpProfile) (time.Duration, error) {
@@ -190,16 +194,26 @@ func parseSample(line string) (int64, bool) {
 }
 
 func updatePHC(name string, profile *ptpv1.PtpProfile, interfaces []string, phc string, timeout time.Duration) error {
-	for adjustment := 0; adjustment < 2; adjustment++ {
+	const maxAdjustments = 2
+	adjustments := 0
+	var previousOffset int64
+	for {
 		offset, err := measureOffset(context.Background(), profile, interfaces, timeout)
 		if err != nil {
 			return fmt.Errorf("measure PHC offset for interfaces %v: %w", interfaces, err)
 		}
-		glog.Infof("phc-first-step measurement complete: profile=%s interfaces=%v PHC=%s samples=%d offset=%d ns", name, interfaces, phc, measurementSamples, offset)
-		if adjustment > 0 && offset <= residualOffsetThreshold && offset >= -residualOffsetThreshold {
-			glog.Infof("phc-first-step residual offset within threshold: profile=%s PHC=%s latestOffset=%d ns threshold=%d ns", name, phc, offset, residualOffsetThreshold)
+		glog.Infof("phc-first-step measurement complete: profile=%s interfaces=%v PHC=%s samples=%d offset=%d ns adjustment=%d", name, interfaces, phc, measurementSamples, offset, adjustments)
+		if offset <= residualOffsetThreshold && offset >= -residualOffsetThreshold {
+			glog.Infof("phc-first-step verified residual offset: profile=%s PHC=%s offset=%d ns threshold=%d ns adjustments=%d", name, phc, offset, residualOffsetThreshold, adjustments)
 			return nil
 		}
+		if adjustments > 0 && int64Distance(offset, 0) >= int64Distance(previousOffset, 0) {
+			return fmt.Errorf("PHC offset did not improve after adjustment %d: before=%d ns after=%d ns", adjustments, previousOffset, offset)
+		}
+		if adjustments == maxAdjustments {
+			return fmt.Errorf("PHC offset remains %d ns after %d adjustments (threshold %d ns)", offset, adjustments, residualOffsetThreshold)
+		}
+		previousOffset = offset
 		phcTime, err := readPHCTime(context.Background(), phc)
 		if err != nil {
 			return fmt.Errorf("read PHC %s: %w", phc, err)
@@ -208,13 +222,22 @@ func updatePHC(name string, profile *ptpv1.PtpProfile, interfaces []string, phc 
 		if err != nil {
 			return fmt.Errorf("calculate corrected PHC time for %s: %w", phc, err)
 		}
-		glog.Infof("phc-first-step correction calculated: profile=%s PHC=%s currentPHC=%d ns targetPHC=%d ns", name, phc, phcTime, corrected)
+		glog.Infof("phc-first-step correction calculated: profile=%s PHC=%s currentPHC=%d ns offset=%d ns targetPHC=%d ns", name, phc, phcTime, offset, corrected)
 		if err = setPHCTime(context.Background(), phc, corrected); err != nil {
 			return fmt.Errorf("set PHC %s: %w", phc, err)
 		}
-		glog.Infof("phc-first-step adjustment applied: profile=%s interfaces=%v PHC=%s adjustment=%d offset=%d ns", name, interfaces, phc, adjustment+1, offset)
+		readback, err := readPHCTime(context.Background(), phc)
+		if err != nil {
+			return fmt.Errorf("verify PHC %s after set: %w", phc, err)
+		}
+		readbackDifference := int64Distance(readback, corrected)
+		glog.Infof("phc-first-step PHC readback: profile=%s PHC=%s targetPHC=%d ns readbackPHC=%d ns difference=%d ns", name, phc, corrected, readback, readbackDifference)
+		if readbackDifference > uint64(residualOffsetThreshold) {
+			return fmt.Errorf("PHC %s readback differs from target by %d ns (target=%d ns, readback=%d ns)", phc, readbackDifference, corrected, readback)
+		}
+		adjustments++
+		glog.Infof("phc-first-step adjustment applied: profile=%s interfaces=%v PHC=%s adjustment=%d offset=%d ns", name, interfaces, phc, adjustments, offset)
 	}
-	return nil
 }
 
 func measureOffset(ctx context.Context, profile *ptpv1.PtpProfile, interfaces []string, timeout time.Duration) (int64, error) {
@@ -365,7 +388,15 @@ func correctedTime(phcTime, offset int64) (int64, error) {
 	if offset > 0 && phcTime < math.MinInt64+offset || offset < 0 && phcTime > math.MaxInt64+offset {
 		return 0, fmt.Errorf("time correction overflows int64")
 	}
+	// ptp4l reports local PHC minus master, so subtracting the offset moves toward the master.
 	return phcTime - offset, nil
+}
+
+func int64Distance(a, b int64) uint64 {
+	if a > b {
+		a, b = b, a
+	}
+	return uint64(b) - uint64(a)
 }
 
 func phcSecondsToNS(value string) (int64, error) {
@@ -483,8 +514,9 @@ func New(name string) (*plugin.Plugin, *interface{}) {
 		return nil, nil
 	}
 	pluginObject := plugin.Plugin{
-		Name:              pluginName,
-		OnPTPConfigChange: onPTPConfigChange,
+		Name:                   pluginName,
+		RunsWithHardwareConfig: true,
+		OnPTPConfigChange:      onPTPConfigChange,
 	}
 	var data interface{}
 	return &pluginObject, &data

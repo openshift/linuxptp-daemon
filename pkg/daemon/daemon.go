@@ -969,8 +969,12 @@ func (dn *Daemon) applyNodePtpProfile(runID int, nodeProfile *ptpv1.PtpProfile) 
 		glog.Infof("Using hardware configs for PTP profile %s instead of plugins", *nodeProfile.Name)
 		if err := dn.hardwareConfigManager.ApplyHardwareConfigsForProfile(nodeProfile); err != nil {
 			glog.Errorf("Failed to apply hardware configs for profile %s: %v", *nodeProfile.Name, err)
-			dn.pluginManager.OnPTPConfigChange(nodeProfile)
+			// Hardware-specific plugins are used only as a fallback.
+			dn.pluginManager.OnPTPConfigChangeWithoutHardwareConfig(nodeProfile)
 		}
+		// Hardware-independent plugins, such as phc-first-step, still run
+		// after HardwareConfig has supplied the resolved interfaces.
+		dn.pluginManager.OnPTPConfigChangeWithHardwareConfig(nodeProfile)
 	} else {
 		glog.Infof("No hardware configs found for PTP profile %s, using plugins", *nodeProfile.Name)
 		dn.pluginManager.OnPTPConfigChange(nodeProfile)
