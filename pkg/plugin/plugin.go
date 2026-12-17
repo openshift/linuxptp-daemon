@@ -6,8 +6,11 @@ import (
 
 // Plugin type
 type Plugin struct {
-	Name                   string
-	Options                interface{}
+	Name    string
+	Options interface{}
+	// RunsWithHardwareConfig marks plugins that remain applicable after the
+	// hardware-specific configuration path has been applied.
+	RunsWithHardwareConfig bool
 	OnPTPConfigChange      OnPTPConfigChange
 	AfterRunPTPCommand     AfterRunPTPCommand
 	PopulateHwConfig       PopulateHwConfig
@@ -41,7 +44,30 @@ type ProcessLog func(*interface{}, string, string) string
 
 // OnPTPConfigChange is plugin interface
 func (pm *PluginManager) OnPTPConfigChange(nodeProfile *ptpv1.PtpProfile) {
+	pm.onPTPConfigChange(nodeProfile, nil)
+}
+
+// OnPTPConfigChangeWithHardwareConfig runs only plugins that are compatible
+// with an already-applied HardwareConfig.
+func (pm *PluginManager) OnPTPConfigChangeWithHardwareConfig(nodeProfile *ptpv1.PtpProfile) {
+	pm.onPTPConfigChange(nodeProfile, func(pluginObject *Plugin) bool {
+		return pluginObject.RunsWithHardwareConfig
+	})
+}
+
+// OnPTPConfigChangeWithoutHardwareConfig runs only plugins that provide the
+// legacy hardware configuration path.
+func (pm *PluginManager) OnPTPConfigChangeWithoutHardwareConfig(nodeProfile *ptpv1.PtpProfile) {
+	pm.onPTPConfigChange(nodeProfile, func(pluginObject *Plugin) bool {
+		return !pluginObject.RunsWithHardwareConfig
+	})
+}
+
+func (pm *PluginManager) onPTPConfigChange(nodeProfile *ptpv1.PtpProfile, selected func(*Plugin) bool) {
 	for pluginName, pluginObject := range pm.Plugins {
+		if selected != nil && !selected(pluginObject) {
+			continue
+		}
 		pluginFunc := pluginObject.OnPTPConfigChange
 		if pluginFunc != nil {
 			pluginFunc(pm.Data[pluginName], nodeProfile)
