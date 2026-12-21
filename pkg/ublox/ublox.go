@@ -3,6 +3,7 @@ package ublox
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"os/exec"
@@ -93,6 +94,7 @@ type UBlox struct {
 	initResults  []string // recorded output from extra init commands with ReportOutput=true
 	mockExp      func(cmdStr string) ([]string, error)
 	cmd          *exec.Cmd
+	pollDone     chan struct{}
 	reader       *bufio.Reader
 	match        string
 	buffer       []string
@@ -112,8 +114,13 @@ func (u *UBlox) InitResults() []string {
 // but before SAVE (e.g., GNSS configuration from HardwareConfig).
 // Returns an error if the underlying gps channel is not available or the protocol version could not be detected.
 func NewUblox(extraCmds ...Command) (*UBlox, error) {
+	return NewUbloxContext(context.Background(), extraCmds...)
+}
+
+// NewUbloxContext stops issuing initialization commands after cancellation.
+func NewUbloxContext(ctx context.Context, extraCmds ...Command) (*UBlox, error) {
 	u := UBlox{}
-	if err := u.Init(extraCmds...); err != nil {
+	if err := u.init(ctx, extraCmds...); err != nil {
 		return nil, err
 	}
 	return &u, nil
@@ -123,6 +130,13 @@ func NewUblox(extraCmds ...Command) (*UBlox, error) {
 // we require for both GNSS monitoring and ts2phc. Optional extraCmds
 // are run after the defaults but before the final SAVE.
 func (u *UBlox) Init(extraCmds ...Command) error {
+	return u.init(context.Background(), extraCmds...)
+}
+
+func (u *UBlox) init(ctx context.Context, extraCmds ...Command) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	runner, err := NewCommandRunner()
 	if err != nil {
 		return fmt.Errorf("no version detected: %w", err)
@@ -138,6 +152,9 @@ func (u *UBlox) Init(extraCmds ...Command) error {
 
 	var errs []error
 	for _, cmd := range cmds {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		output, runErr := runner.Run(cmd)
 		errs = append(errs, runErr)
 		if cmd.ReportOutput {
@@ -167,6 +184,10 @@ func (u *UBlox) UbloxPollPull() string {
 // UbloxPollInit initializes the poll thread
 func (u *UBlox) UbloxPollInit() {
 	if u.getStatus() == ubxtoolNew || u.getStatus() == ubxtoolDead {
+		if u.pollDone != nil {
+			<-u.pollDone
+			u.pollDone = nil
+		}
 		u.buffermutex.Lock()
 		u.bufferlen = 0
 		u.buffer = nil
@@ -174,10 +195,14 @@ func (u *UBlox) UbloxPollInit() {
 		// Run via `python -u ubxtool` to force unbuffered stdin/stdout
 		args := []string{"-u", UBXCommand, "-t", "-P", u.protoVersion, "-w", pollTimeout}
 		u.cmd = exec.Command("python3", args...)
-		stdoutreader, _ := u.cmd.StdoutPipe()
+		stdoutreader, err := u.cmd.StdoutPipe()
+		if err != nil {
+			glog.Errorf("UbloxPoll err=%s", err)
+			return
+		}
 		u.reader = bufio.NewReader(stdoutreader)
 		u.setStatus(ubxtoolActive)
-		err := u.cmd.Start()
+		err = u.cmd.Start()
 		if err != nil {
 			glog.Errorf("UbloxPoll err=%s", err.Error())
 			// TODO: Switching this to ubxtoolDead would allow recovery in the
@@ -186,7 +211,18 @@ func (u *UBlox) UbloxPollInit() {
 		} else {
 			pid := u.cmd.Process.Pid
 			glog.Infof("Starting ubxtool polling with PID=%d", pid)
-			go u.UbloxPollPushThread()
+			done := make(chan struct{})
+			u.pollDone = done
+			go func() {
+				defer close(done)
+				u.UbloxPollPushThread()
+				_ = u.cmd.Wait()
+				u.statusMutex.Lock()
+				if u.status != ubxtoolStopped {
+					u.status = ubxtoolDead
+				}
+				u.statusMutex.Unlock()
+			}()
 		}
 	}
 }
@@ -196,9 +232,6 @@ func (u *UBlox) UbloxPollPushThread() {
 	for {
 		output, err := u.reader.ReadString('\n')
 		if err != nil {
-			if u.getStatus() != ubxtoolStopped {
-				u.setStatus(ubxtoolDead)
-			}
 			glog.Errorf("ublox poll thread error %s", err)
 			return
 		} else if len(output) > 0 {
@@ -227,22 +260,21 @@ func (u *UBlox) getStatus() int {
 
 // UbloxPollReset resets the ubxtool poll process
 func (u *UBlox) UbloxPollReset() {
-	pid := u.cmd.Process.Pid
-	glog.Infof("Resetting ubxtool polling with PID=%d", pid)
-	_ = u.cmd.Process.Kill()
-	if u.getStatus() != ubxtoolStopped {
-		u.setStatus(ubxtoolDead)
-	}
-	u.cmd.Wait()
+	u.joinPoll()
 }
 
 // UbloxPollStop stops the ubxtool poll process
 func (u *UBlox) UbloxPollStop() {
-	pid := u.cmd.Process.Pid
-	glog.Infof("Stopping ubxtool polling with PID=%d", pid)
 	u.setStatus(ubxtoolStopped)
-	_ = u.cmd.Process.Kill()
-	u.cmd.Wait()
+	u.joinPoll()
+}
+
+func (u *UBlox) joinPoll() {
+	if u.pollDone != nil {
+		_ = u.cmd.Process.Kill()
+		<-u.pollDone
+		u.pollDone = nil
+	}
 }
 
 // ExtractOffset extracts the tAcc offset from a single ubxtool data line.

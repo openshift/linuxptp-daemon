@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"os"
@@ -35,6 +36,8 @@ type gpspipe struct {
 	serialPort string
 	exitCh     chan struct{}
 	stopped    bool
+	ctx        context.Context
+	cancel     context.CancelFunc
 	messageTag string
 	c          net.Conn
 }
@@ -69,62 +72,8 @@ func (gp *gpspipe) Stopped() bool {
 
 // CmdStop ... stop gpspipe
 func (gp *gpspipe) CmdStop() {
-	defer func() {
-		// Clean up (delete) the named pipe, this ensures that the named pipe is deleted when the process is terminated
-		// no stale data is left in the named pipe
-		err := os.Remove(GPSPIPE_SERIALPORT)
-		if err != nil && !os.IsNotExist(err) {
-			glog.Errorf("Failed to delete named pipe: %s", GPSPIPE_SERIALPORT)
-		}
-		glog.Infof("Process %s terminated", gp.name)
-	}()
-	glog.Infof("stopping %s...", gp.name)
-
-	// Always set the stopped flag first
 	gp.setStopped(true)
-	gp.ProcessStatus(nil, PtpProcessDown)
-
-	if gp.cmd == nil {
-		return
-	}
-
-	if gp.cmd.Process != nil {
-		glog.Infof("Sending TERM to (%s) PID: %d", gp.name, gp.cmd.Process.Pid)
-		signalErr := gp.cmd.Process.Signal(syscall.SIGTERM)
-		if signalErr != nil {
-			glog.Errorf("Failed to send term signal to named pipe: %s", GPSPIPE_SERIALPORT)
-			return
-		}
-
-		// Wait for process to terminate with timeout
-		done := make(chan error, 1)
-		go func() {
-			done <- gp.cmd.Wait()
-		}()
-
-		select {
-		case err := <-done:
-			if err != nil {
-				glog.Warningf("Process %s exited with error: %v", gp.name, err)
-			} else {
-				glog.Infof("Process %s terminated gracefully", gp.name)
-			}
-		case <-time.After(5 * time.Second):
-			glog.Warningf("Process %s did not terminate gracefully, sending SIGKILL", gp.name)
-			if err := gp.cmd.Process.Signal(syscall.SIGKILL); err != nil {
-				glog.Errorf("Failed to send SIGKILL to process %s: %v", gp.name, err)
-			}
-			// Add a second timeout to ensure Wait() doesn't hang forever
-			select {
-			case err := <-done:
-				glog.Warningf("Process %s exited after SIGKILL: %v", gp.name, err)
-			case <-time.After(2 * time.Second):
-				glog.Errorf("Process %s failed to exit even after SIGKILL", gp.name)
-			}
-		}
-
-	}
-
+	gp.cancel()
 }
 
 // CmdInit ... initialize gpspipe
@@ -133,32 +82,32 @@ func (gp *gpspipe) CmdInit() {
 		gp.name = GPSPIPE_PROCESSNAME
 	}
 	gp.cmdLine = fmt.Sprintf("/usr/local/bin/gpspipe -v -R -l -o %s", gp.SerialPort())
+	gp.ctx, gp.cancel = context.WithCancel(context.Background())
 }
 
 func (gp *gpspipe) ProcessStatus(c net.Conn, status int64) {
+	gp.execMutex.Lock()
 	if c != nil {
 		gp.c = c
 	}
-	processStatus(gp.c, gp.name, gp.messageTag, status)
+	c = gp.c
+	gp.execMutex.Unlock()
+	processStatus(c, gp.name, gp.messageTag, status)
 }
 
 // CmdRun ... run gpspipe
 func (gp *gpspipe) CmdRun(stdoutToSocket bool) {
+	defer close(gp.exitCh)
+	if gp.ctx.Err() != nil {
+		return
+	}
 	defer func() {
-		select {
-		case gp.exitCh <- struct{}{}:
-		default:
+		if err := os.Remove(GPSPIPE_SERIALPORT); err != nil && !os.IsNotExist(err) {
+			glog.Errorf("failed to delete named pipe %s: %v", GPSPIPE_SERIALPORT, err)
 		}
 	}()
 
-	for {
-		// Check if we should stop before starting a new process
-		if gp.Stopped() {
-			gp.ProcessStatus(nil, PtpProcessDown)
-			glog.Infof("Process %s terminated and will not be restarted. Exiting.", gp.name)
-			break
-		}
-
+	for gp.ctx.Err() == nil {
 		// Ensure named pipe is created before starting the process
 		// This handles cases where another process might have deleted the named pipe
 		if err := mkFifo(); err != nil {
@@ -167,36 +116,31 @@ func (gp *gpspipe) CmdRun(stdoutToSocket bool) {
 			// and it panics if it fails
 		}
 
-		gp.ProcessStatus(nil, PtpProcessUp)
-		glog.Infof("Starting %s...", gp.Name())
-		glog.Infof("%s cmd: %+v", gp.Name(), gp.cmd)
-		gp.cmd.Stderr = os.Stderr
+		cmd := profileCommand(gp.ctx, gp.cmd.Args)
+		cmd.Stderr = os.Stderr
 
 		// Start the process
-		err := gp.cmd.Start()
+		err := cmd.Start()
 		if err != nil {
 			glog.Errorf("CmdRun() error starting %s: %v", gp.Name(), err)
 			// Wait before retrying
-			time.Sleep(1 * time.Second)
+			if !waitContext(gp.ctx, time.Second) {
+				return
+			}
 			continue
 		}
 
 		// Wait for the process to complete using goroutine pattern
-		err = gp.cmd.Wait()
+		gp.ProcessStatus(nil, PtpProcessUp)
+		err = cmd.Wait()
 		if err != nil {
 			glog.Errorf("CmdRun() error waiting for %s: %v, attempting to restart", gp.Name(), err)
 		}
 
 		// Check if we should stop after process completes
-		if gp.Stopped() {
-			gp.ProcessStatus(nil, PtpProcessDown)
-			glog.Infof("Process %s terminated and will not be restarted. Exiting.", gp.name)
-			break
+		if !waitContext(gp.ctx, time.Second) {
+			return
 		}
-
-		// Create new command for restart
-		gp.cmd = exec.Command(gp.cmd.Args[0], gp.cmd.Args[1:]...)
-		time.Sleep(1 * time.Second)
 	}
 }
 

@@ -302,7 +302,7 @@ func TestEventHandler_ProcessEvents(t *testing.T) {
 
 	logOut := make(chan string, 100)
 	eChannel := make(chan event.Event, 100)
-	closeChn := make(chan bool)
+	closeChn := make(chan struct{})
 	go listenToEvents(closeChn, logOut)
 	eventManager := event.Init("node", true, "/tmp/go.sock", eChannel, closeChn, nil, nil, nil)
 	go eventManager.ProcessEvents()
@@ -349,11 +349,11 @@ func TestEventHandler_ProcessEvents(t *testing.T) {
 		}
 	}
 
-	closeChn <- true
+	close(closeChn)
 	time.Sleep(1 * time.Second)
 }
 
-func listenToEvents(closeChn chan bool, logOut chan string) {
+func listenToEvents(closeChn chan struct{}, logOut chan string) {
 	l, sErr := Listen("/tmp/go.sock")
 	if sErr != nil {
 		glog.Infof("error setting up socket %s", sErr)

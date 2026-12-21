@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/alias"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/network"
@@ -36,6 +37,7 @@ var cliArgsSlaveFlagsRegex = regexp.MustCompile(`--(slaveOnly|clientOnly)(\s+1|=
 // and contains linuxPTP conf to be updated. It's rendered
 // and passed to linuxptp instance by daemon.
 type LinuxPTPConfUpdate struct {
+	mu                     sync.Mutex
 	UpdateCh               chan bool
 	NodeProfiles           []ptpv1.PtpProfile
 	appliedNodeProfileJSON []byte
@@ -46,25 +48,14 @@ type LinuxPTPConfUpdate struct {
 // This triggers the same restart mechanism used for PtpConfig changes
 func (l *LinuxPTPConfUpdate) TriggerRestartForHardwareChange() error {
 	glog.Info("Triggering PTP restart due to hardware configuration change")
-
-	// Send the same signal that PtpConfig changes use
-	select {
-	case l.UpdateCh <- true:
-		glog.Info("Successfully sent restart signal for hardware configuration change")
-		return nil
-	default:
-		// Channel might be full, this shouldn't normally happen but handle gracefully
-		glog.Warning("UpdateCh channel is full, restart signal may be delayed")
-		go func() {
-			l.UpdateCh <- true
-		}()
-		return nil
-	}
+	return l.requestApply()
 }
 
 // GetCurrentPTPProfiles implements HardwareConfigRestartTrigger interface
 // Returns the names of currently active PTP profiles
 func (l *LinuxPTPConfUpdate) GetCurrentPTPProfiles() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if l.NodeProfiles == nil {
 		return []string{}
 	}
@@ -78,6 +69,16 @@ func (l *LinuxPTPConfUpdate) GetCurrentPTPProfiles() []string {
 
 	glog.Infof("Current active PTP profiles: %v", profileNames)
 	return profileNames
+}
+
+func (l *LinuxPTPConfUpdate) profilesSnapshot() []ptpv1.PtpProfile {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	profiles := make([]ptpv1.PtpProfile, len(l.NodeProfiles))
+	for i := range l.NodeProfiles {
+		l.NodeProfiles[i].DeepCopyInto(&profiles[i])
+	}
+	return profiles
 }
 
 type ptp4lConfOption struct {
@@ -164,13 +165,15 @@ func NewLinuxPTPConfUpdate() (*LinuxPTPConfUpdate, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to read %s: %v", PTP4L_CONF_FILE_PATH, err)
 	}
-	return &LinuxPTPConfUpdate{UpdateCh: make(chan bool, 10), defaultPTP4lConfig: defaultPTP4lConfig}, nil
+	return &LinuxPTPConfUpdate{UpdateCh: make(chan bool, 1), defaultPTP4lConfig: defaultPTP4lConfig}, nil
 }
 
 // UpdateConfig updates the PTP configuration from the provided JSON.
 // If ptpAuthUpdated is true, the configuration will be reapplied even if the JSON hasn't changed.
 // This is used when security files (sa_file) have been updated and PTP processes need to restart.
 func (l *LinuxPTPConfUpdate) UpdateConfig(nodeProfilesJSON []byte, ptpAuthUpdated bool) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	jsonChanged := !bytes.Equal(l.appliedNodeProfileJSON, nodeProfilesJSON)
 
 	if !jsonChanged && !ptpAuthUpdated {
@@ -184,13 +187,9 @@ func (l *LinuxPTPConfUpdate) UpdateConfig(nodeProfilesJSON []byte, ptpAuthUpdate
 
 	if nodeProfiles, ok := tryToLoadConfig(nodeProfilesJSON); ok {
 		glog.Infof("load profiles: %d profiles loaded", len(nodeProfiles))
-		l.appliedNodeProfileJSON = nodeProfilesJSON
+		l.appliedNodeProfileJSON = bytes.Clone(nodeProfilesJSON)
 		l.NodeProfiles = nodeProfiles
-		glog.Info("Sending update signal to daemon via UpdateCh")
-		l.UpdateCh <- true
-		glog.Info("Update signal sent successfully")
-
-		return nil
+		return l.requestApply()
 	}
 
 	if nodeProfiles, ok := tryToLoadOldConfig(nodeProfilesJSON); ok {
@@ -202,14 +201,20 @@ func (l *LinuxPTPConfUpdate) UpdateConfig(nodeProfilesJSON []byte, ptpAuthUpdate
 		}
 
 		glog.Info("load profiles using old method")
-		l.appliedNodeProfileJSON = nodeProfilesJSON
+		l.appliedNodeProfileJSON = bytes.Clone(nodeProfilesJSON)
 		l.NodeProfiles = nodeProfiles
-		l.UpdateCh <- true
-
-		return nil
+		return l.requestApply()
 	}
 
 	return fmt.Errorf("unable to load profile config")
+}
+
+func (l *LinuxPTPConfUpdate) requestApply() error {
+	select {
+	case l.UpdateCh <- true:
+	default: // A pending notification will apply the latest snapshot.
+	}
+	return nil
 }
 
 // Try to load the multiple policy config

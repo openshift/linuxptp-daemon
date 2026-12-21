@@ -63,6 +63,7 @@ func Dial(cfg *netlink.Config) (*Conn, error) {
 
 	f, err := c.GetFamily("dpll")
 	if err != nil {
+		_ = c.Close()
 		return nil, err
 	}
 

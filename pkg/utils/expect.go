@@ -14,20 +14,26 @@ const (
 
 // CloseExpect gracefully closes a GExpect instance by sending SIGTERM and waiting for completion.
 func CloseExpect(exp *expect.GExpect, r <-chan error) {
-	if exp == nil {
+	if exp == nil || r == nil {
 		return
 	}
-	defer func() {
+	if err := exp.SendSignal(syscall.SIGTERM); err != nil {
 		_ = exp.Close()
-	}()
-	_ = exp.SendSignal(syscall.SIGTERM)
-	for timeout := time.After(sigTimeout); ; {
-		select {
-		case <-r:
-			return
-		case <-timeout:
-			_ = exp.Send("\x03")
-			return
-		}
 	}
+	select {
+	case <-r:
+	case <-time.After(sigTimeout):
+		_ = exp.SendSignal(syscall.SIGKILL)
+		<-r
+	}
+}
+
+// ExpectCompletion remains observable after a monitor reads the single goexpect exit result.
+func ExpectCompletion(result <-chan error) <-chan error {
+	done := make(chan error, 1)
+	go func() {
+		done <- <-result
+		close(done)
+	}()
+	return done
 }

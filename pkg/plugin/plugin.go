@@ -19,6 +19,22 @@ type Plugin struct {
 	PopulateHwConfig       PopulateHwConfig
 	RegisterEnableCallback RegisterEnableCallback
 	ProcessLog             ProcessLog
+	BindProfile            func(*interface{}, <-chan struct{}) func()
+}
+
+// BindProfile gives asynchronous plugin work a stop signal and a retirement join.
+func (pm *PluginManager) BindProfile(done <-chan struct{}) func() {
+	var waits []func()
+	for name, p := range pm.Plugins {
+		if p.BindProfile != nil {
+			waits = append(waits, p.BindProfile(pm.Data[name], done))
+		}
+	}
+	return func() {
+		for _, wait := range waits {
+			wait()
+		}
+	}
 }
 
 // PluginManager type

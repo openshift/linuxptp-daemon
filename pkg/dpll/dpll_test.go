@@ -181,7 +181,7 @@ func TestDpllConfig_MonitorProcessGNSS(t *testing.T) {
 	dpll.MockDpllReplies = make(chan *nl.DoDeviceGetReply, 1)
 	assert.True(t, dpll.MockDpllReplies != nil)
 	eChannel := make(chan event.Event, 10)
-	closeChn := make(chan bool)
+	closeChn := make(chan struct{})
 	// event has to be running before dpll is started
 	eventProcessor := event.Init("node", false, "/tmp/go.sock", eChannel, closeChn, nil, nil, nil)
 	d := dpll.NewDpll(clockid, 10, 2, 5, "ens01",
@@ -216,14 +216,14 @@ func TestDpllConfig_MonitorProcessGNSS(t *testing.T) {
 		assert.Equal(t, tt.expectedState, d.State(), tt.desc)
 		assert.Equal(t, tt.expectedInSpecState, d.InSpec())
 	}
-	closeChn <- true
+	close(closeChn)
 }
 
 func TestDpllConfig_MonitorProcessPPS(t *testing.T) {
 	dpll.MockDpllReplies = make(chan *nl.DoDeviceGetReply, 1)
 	assert.True(t, dpll.MockDpllReplies != nil)
 	eChannel := make(chan event.Event, 10)
-	closeChn := make(chan bool)
+	closeChn := make(chan struct{})
 	// event has to be running before dpll is started
 	eventProcessor := event.Init("node", false, "/tmp/go.sock", eChannel, closeChn, nil, nil, nil)
 	d := dpll.NewDpll(clockid, 10, 2, 5, "ens01",
@@ -256,14 +256,14 @@ func TestDpllConfig_MonitorProcessPPS(t *testing.T) {
 		assert.Equal(t, tt.expectedInSpecState, d.InSpec(), tt.desc)
 
 	}
-	closeChn <- true
+	close(closeChn)
 }
 
 func TestDpllConfig_MonitorProcessPartial(t *testing.T) {
 	dpll.MockDpllReplies = make(chan *nl.DoDeviceGetReply, 1)
 	assert.True(t, dpll.MockDpllReplies != nil)
 	eChannel := make(chan event.Event, 10)
-	closeChn := make(chan bool)
+	closeChn := make(chan struct{})
 	// event has to be running before dpll is started
 	eventProcessor := event.Init("node", false, "/tmp/go.sock", eChannel, closeChn, nil, nil, nil)
 	d := dpll.NewDpll(clockid, 10, 2, 5, "ens01",
@@ -300,7 +300,7 @@ func TestDpllConfig_MonitorProcessPartial(t *testing.T) {
 
 	assert.Equal(t, int64(2), d.PhaseStatus(), "phase status should be locked")
 	assert.Equal(t, event.PTP_LOCKED, d.State(), "state should be locked based only on phase status")
-	closeChn <- true
+	close(closeChn)
 }
 
 func TestSysfs(t *testing.T) {

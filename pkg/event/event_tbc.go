@@ -271,6 +271,11 @@ func (e *EventHandler) updateBCState(event Event) (clockSyncState, bool, bool) {
 // UpdateUpstreamParentDataSet updates the upstream time properties, parent data set, and current data set
 // for the leading clock and triggers downstream data updates when changes are detected.
 func (e *EventHandler) UpdateUpstreamParentDataSet(parentDS protocol.ParentDataSet) {
+	e.Lock()
+	defer e.Unlock()
+	if e.stopping() {
+		return
+	}
 	if !parentDS.Equal(e.LeadingClockData.upstreamParentDataSet) {
 		e.LeadingClockData.upstreamParentDataSet = &parentDS
 	}
@@ -279,7 +284,7 @@ func (e *EventHandler) UpdateUpstreamParentDataSet(parentDS protocol.ParentDataS
 func (e *EventHandler) updateDownstreamData(cfgName string) {
 	e.Lock()
 	data, ok := e.clkSyncState[cfgName]
-	if !ok {
+	if !ok || e.stopping() {
 		e.Unlock()
 		return
 	}
@@ -295,11 +300,16 @@ func (e *EventHandler) updateDownstreamData(cfgName string) {
 	e.downstreamCancel[cfgName] = cancel
 	e.Unlock()
 
-	if state == PTP_LOCKED {
-		go e.downstreamAnnounceIWF(ctx, cfgName)
-	} else {
-		go e.announceLocalData(cfgName)
-	}
+	e.workers.Go(func() {
+		if e.stopping() || ctx.Err() != nil {
+			return
+		}
+		if state == PTP_LOCKED {
+			e.downstreamAnnounceIWF(ctx, cfgName)
+		} else {
+			e.announceLocalData(cfgName)
+		}
+	})
 }
 
 // EmitClockClass emits the current clock class and accuracy for the specified configuration.
@@ -334,17 +344,18 @@ func (e *EventHandler) announceLocalData(cfgName string) {
 	clockClass := state.clockClass
 	clockAccuracy := state.clockAccuracy
 	e.Unlock()
+	if e.stopping() {
+		return
+	}
 
 	egp := protocol.ExternalGrandmasterProperties{
 		GrandmasterIdentity: clockID,
 		StepsRemoved:        0,
 	}
 	glog.Infof("EGP %++v", egp)
-	go func() {
-		if err := pmc.SetExternalGMPropertiesNP(controlledPortsConfig, egp); err != nil {
-			glog.Errorf("Failed to set external GM properties: %v", err)
-		}
-	}()
+	if err := pmc.SetExternalGMPropertiesNP(controlledPortsConfig, egp); err != nil {
+		glog.Errorf("Failed to set external GM properties: %v", err)
+	}
 	e.announceClockClass(clockClass, clockAccuracy, cfgName)
 	gs := protocol.GrandmasterSettings{
 		ClockQuality: fbprotocol.ClockQuality{
@@ -386,16 +397,16 @@ func (e *EventHandler) announceLocalData(cfgName string) {
 
 	default:
 	}
-	go func() {
+	if !e.stopping() {
 		if err := pmc.SetGMSettings(controlledPortsConfig, gs); err != nil {
 			glog.Errorf("Failed to set GM settings: %v", err)
 		}
-	}()
-	go func() {
+	}
+	if !e.stopping() {
 		if err := pmc.SetGMSettings(cfgName, gs); err != nil {
 			glog.Errorf("Failed to set GM settings: %v", err)
 		}
-	}()
+	}
 }
 
 // applyIfLockedBC acquires the lock, checks that the BC state is still
@@ -405,7 +416,7 @@ func (e *EventHandler) applyIfLockedBC(cfgName, context string, fn func()) bool 
 	e.Lock()
 	defer e.Unlock()
 	stateData, ok := e.clkSyncState[cfgName]
-	if !ok || stateData.state != PTP_LOCKED {
+	if !ok || stateData.state != PTP_LOCKED || e.stopping() {
 		state := PTP_NOTSET
 		if ok {
 			state = stateData.state
@@ -433,7 +444,7 @@ func (e *EventHandler) downstreamAnnounceIWF(ctx context.Context, cfgName string
 		return
 	}
 
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || e.stopping() {
 		glog.Info("downstreamAnnounceIWF: cancelled after PMC fetch")
 		return
 	}
@@ -446,7 +457,7 @@ func (e *EventHandler) downstreamAnnounceIWF(ctx context.Context, cfgName string
 		return
 	}
 
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || e.stopping() {
 		glog.Info("downstreamAnnounceIWF: cancelled before announce")
 		return
 	}

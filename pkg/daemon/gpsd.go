@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/golang/glog"
@@ -49,7 +48,6 @@ type GPSD struct {
 	processConfig        config.ProcessConfig
 	gmInterface          string
 	messageTag           string
-	ublxTool             *ublox.UBlox
 	gnssInitCmds         ublox.CommandList      // optional HardwareConfig GNSS init commands
 	gnssResultsFn        func(results []string) // callback to store GNSS init results
 	gpsdSession          *gpsdlib.Session
@@ -57,6 +55,7 @@ type GPSD struct {
 	sourceLost           bool
 	monitorCtx           context.Context
 	monitorCancel        context.CancelFunc
+	profileDone          <-chan struct{}
 	c                    net.Conn
 	// cmdRunner executes an external command; defaults to exec.CommandContext and
 	// can be overridden in tests to inject a fake command.
@@ -98,26 +97,8 @@ func (g *GPSD) Stopped() bool {
 
 // CmdStop .... stop
 func (g *GPSD) CmdStop() {
-	glog.Infof("stopping %s...", g.name)
-	// Need to ensure cleanup to workaround ublox cpu spike bug
-	if g.ublxTool != nil {
-		g.ublxTool.UbloxPollStop()
-	}
-	if g.cmd == nil {
-		return
-	}
 	g.setStopped(true)
-	g.ProcessStatus(nil, PtpProcessDown)
-	if g.cmd.Process != nil {
-		glog.Infof("Sending TERM to PID: %d", g.cmd.Process.Pid)
-		err := g.cmd.Process.Signal(syscall.SIGTERM)
-		if err != nil {
-			glog.Infof("Process %s (%d) failed to terminate", g.name, g.cmd.Process.Pid)
-		}
-	}
-	<-g.exitCh // waiting for all child routines to exit; we could add timeout to avoid waiting
 	g.monitorCancel()
-	glog.Infof("Process %s terminated", g.name)
 }
 
 // CmdInit ... initialize GPSD
@@ -155,48 +136,43 @@ func (g *GPSD) resetSerialPort(ctx context.Context) error {
 
 // ProcessStatus ...
 func (g *GPSD) ProcessStatus(c net.Conn, status int64) {
+	g.execMutex.Lock()
 	if c != nil {
 		g.c = c
 	}
-
-	processStatus(g.c, g.name, g.messageTag, status)
+	c = g.c
+	g.execMutex.Unlock()
+	processStatus(c, g.name, g.messageTag, status)
 }
 
 // CmdRun ... run GPSD
 func (g *GPSD) CmdRun(stdoutToSocket bool) {
-	go g.MonitorGNSSEventsWithUblox()
-
-	for {
-		g.ProcessStatus(nil, PtpProcessUp)
-		glog.Infof("Starting %s...", g.Name())
-		glog.Infof("%s cmd: %+v", g.Name(), g.cmd)
-		g.cmd.Stderr = &filteringStderrWriter{}
-		var err error
-		// Don't restart after termination
-		if !g.Stopped() {
-			time.Sleep(1 * time.Second)
-			if resetErr := g.resetSerialPort(g.monitorCtx); resetErr != nil {
-				glog.Warningf("gpsd: proceeding with start despite serial port reset failure: %v", resetErr)
-			}
-			err = g.cmd.Start() // this is asynchronous call,
-			if err != nil {
-				glog.Errorf("CmdRun() error starting %s: %v", g.Name(), err)
-			}
-			err = g.cmd.Wait()
-			if err != nil {
+	defer close(g.exitCh)
+	if g.monitorCtx.Err() != nil {
+		return
+	}
+	var monitor sync.WaitGroup
+	monitor.Go(g.MonitorGNSSEventsWithUblox)
+	defer func() {
+		g.monitorCancel()
+		monitor.Wait()
+	}()
+	for waitContext(g.monitorCtx, time.Second) {
+		if err := g.resetSerialPort(g.monitorCtx); err != nil && g.monitorCtx.Err() == nil {
+			glog.Warningf("gpsd: proceeding with start despite serial port reset failure: %v", err)
+		}
+		cmd := profileCommand(g.monitorCtx, g.cmd.Args)
+		cmd.Stderr = &filteringStderrWriter{}
+		if err := cmd.Start(); err != nil {
+			glog.Errorf("CmdRun() error starting %s: %v", g.Name(), err)
+		} else {
+			g.ProcessStatus(nil, PtpProcessUp)
+			if err := cmd.Wait(); err != nil && g.monitorCtx.Err() == nil {
 				glog.Errorf("CmdRun() error waiting for %s: %v", g.Name(), err)
 			}
 		}
-		time.Sleep(connectionRetryInterval) // Delay to prevent flooding restarts if startup fails
-		// Don't restart after termination
-		if g.Stopped() {
-			glog.Infof("not recreating %s...", g.name)
-			g.exitCh <- struct{}{} // cmdStop is waiting for confirmation
-			break
-		} else {
-			glog.Infof("Recreating %s...", g.name)
-			newCmd := exec.Command(g.cmd.Args[0], g.cmd.Args[1:]...)
-			g.cmd = newCmd
+		if !waitContext(g.monitorCtx, connectionRetryInterval) {
+			return
 		}
 	}
 }
@@ -204,44 +180,30 @@ func (g *GPSD) CmdRun(stdoutToSocket bool) {
 // MonitorGNSSEventsWithUblox ... monitor GNSS events with ublox
 func (g *GPSD) MonitorGNSSEventsWithUblox() {
 	ticker := time.NewTicker(GNSSMONITOR_INTERVAL)
-	doneFn := func() {
-		select {
-		case g.processConfig.EventChannel <- event.Event{
-			Source:    event.GNSS,
-			CfgName:   g.processConfig.ConfigName,
-			ClockType: g.processConfig.ClockType,
-			Time:      time.Now().UnixMilli(),
-			Reset:     true,
-		}:
-		default:
-			glog.Error("failed to send gnss terminated event to eventHandler")
-		}
-		ticker.Stop()
-	}
-	for {
-		ublx, err := ublox.NewUblox(g.gnssInitCmds...)
+	defer ticker.Stop()
+	for g.monitorCtx.Err() == nil {
+		ublx, err := ublox.NewUbloxContext(g.monitorCtx, g.gnssInitCmds...)
 		if err != nil {
 			glog.Errorf("failed to initialize GNSS monitoring via ublox %s", err)
 			select {
 			case <-g.monitorCtx.Done():
-				doneFn()
 				return
 			case <-time.After(GNSSMONITOR_INTERVAL):
 				continue
 			}
 		}
-		g.ublxTool = ublx
-		if results := ublx.InitResults(); len(results) > 0 && g.gnssResultsFn != nil {
+		defer ublx.UbloxPollStop()
+		if results := ublx.InitResults(); g.monitorCtx.Err() == nil && len(results) > 0 && g.gnssResultsFn != nil {
 			g.gnssResultsFn(results)
 		}
 		missedTickers := 0
-		for {
+		for g.monitorCtx.Err() == nil {
 			select {
 			case <-ticker.C:
 				ublx.UbloxPollInit()
 				var lines []string
 				emptyCount := 0
-				for {
+				for g.monitorCtx.Err() == nil {
 					line := ublx.UbloxPollPull()
 					if len(line) == 0 {
 						emptyCount++
@@ -259,14 +221,14 @@ func (g *GPSD) MonitorGNSSEventsWithUblox() {
 					missedTickers = 0
 					lines = append(lines, line)
 				}
-				if len(lines) > 0 {
+				if len(lines) > 0 && g.monitorCtx.Err() == nil {
 					g.processGNSSLines(lines)
 				}
 			case <-g.monitorCtx.Done():
-				doneFn()
 				return
 			}
 		}
+		return
 	}
 }
 
@@ -325,7 +287,8 @@ func (g *GPSD) processGNSSLines(lines []string) {
 	}
 	if timeLs != nil && leap.LeapMgr != nil {
 		select {
-		case leap.LeapMgr.UbloxLsInd <- *timeLs:
+		case leap.LeapMgr.UbloxLsInd <- leap.TimeLsIndication{TimeLs: *timeLs, ProfileDone: g.profileDone}:
+		case <-g.profileDone:
 		case <-time.After(100 * time.Millisecond):
 			glog.Infof("failed to send leap event updates")
 		}

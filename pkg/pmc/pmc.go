@@ -110,7 +110,6 @@ func RunPMCExpSetGMSettings(configFileName string, g protocol.GrandmasterSetting
 			glog.Errorf("RunPMCExpSetGMSettings: failed to spawn pmc: %v", err)
 			continue
 		}
-		defer utils.CloseExpect(exp, r)
 
 		if err = exp.Send(cmdStr + "\n"); err != nil {
 			glog.Errorf("RunPMCExpSetGMSettings: failed to send command: %v", err)
@@ -124,8 +123,10 @@ func RunPMCExpSetGMSettings(configFileName string, g protocol.GrandmasterSetting
 			continue
 		}
 		glog.Infof("RunPMCExpSetGMSettings: pmc result: %s", result)
+		utils.CloseExpect(exp, r)
 		return nil
 	}
+	utils.CloseExpect(exp, r)
 	return err
 }
 
@@ -457,7 +458,7 @@ func getSubcribeEvents(exp *expect.GExpect) (*protocol.SubscribedEvents, error) 
 }
 
 // GetPMCMontior spawns and initializes a PMC monitoring process.
-func GetPMCMontior(configFileName string) (*expect.GExpect, <-chan error, error) {
+func GetPMCMontior(configFileName string, stop <-chan struct{}) (*expect.GExpect, <-chan error, error) {
 	timeout := time.After(10 * montiorStartTimeout)
 	var exp *expect.GExpect
 	var r <-chan error
@@ -466,25 +467,30 @@ func GetPMCMontior(configFileName string) (*expect.GExpect, <-chan error, error)
 	for {
 		if exp != nil {
 			utils.CloseExpect(exp, r)
-			time.Sleep(monitorRetryInterval)
+			exp = nil
+		}
+		select {
+		case <-stop:
+			return nil, nil, fmt.Errorf("PMC monitor stopped during setup")
+		case <-timeout:
+			return nil, nil, fmt.Errorf("timed out waiting for pmc to start")
+		default:
 		}
 		cmd := pmcCmdConstPart + configFileName
 		glog.Errorf("Spawning process '%s' for monitoring pmc", cmd)
-		exp, r, err = expect.Spawn(cmd, monitorExpectTimeout)
+		exp, r, err = expect.Spawn(cmd, monitorExpectTimeout, expect.SendTimeout(cmdTimeout))
 		if err != nil {
 			glog.Errorf("Failed to spawn moniotring pmc process")
-			continue
+		} else {
+			r = utils.ExpectCompletion(r)
+			if _, subscribeErr := getSubcribeEvents(exp); subscribeErr == nil {
+				return exp, r, nil
+			}
 		}
 		select {
-		case <-timeout:
-			return exp, r, fmt.Errorf("timed out waiting for pmc to start")
-		case <-r:
-			return exp, r, fmt.Errorf("pmc need to be restarted")
-		default:
-			if _, subscribeErr := getSubcribeEvents(exp); subscribeErr != nil {
-				continue
-			}
-			return exp, r, nil
+		case <-stop:
+			return exp, r, fmt.Errorf("PMC monitor stopped during setup")
+		case <-time.After(monitorRetryInterval):
 		}
 	}
 }

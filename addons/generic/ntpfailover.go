@@ -15,8 +15,10 @@ import (
 type ntpFailoverPluginData struct {
 	gnssFailover    bool
 	cmdSetEnabled   map[string]func(bool)
-	enableQueues    map[string]chan bool
+	enableQueues    map[string]chan func()
 	enableQueueMu   sync.Mutex
+	workers         sync.WaitGroup
+	profileDone     <-chan struct{}
 	pcfsmState      int
 	pcfsmMutex      sync.Mutex
 	ts2phcTolerance time.Duration
@@ -57,33 +59,48 @@ func invokeSetEnabled(pluginData *ntpFailoverPluginData, pname string, enabled b
 	if pluginData == nil {
 		return
 	}
-	if pluginData.cmdSetEnabled[pname] == nil {
+	fn := pluginData.cmdSetEnabled[pname]
+	if fn == nil {
 		return
 	}
-	pluginData.queueFor(pname) <- enabled
+	select {
+	case pluginData.queueFor(pname) <- func() { fn(enabled) }:
+	case <-pluginData.profileDone:
+	}
 }
 
-func (d *ntpFailoverPluginData) queueFor(pname string) chan bool {
+func (d *ntpFailoverPluginData) queueFor(pname string) chan func() {
 	d.enableQueueMu.Lock()
 	defer d.enableQueueMu.Unlock()
 	if d.enableQueues == nil {
-		d.enableQueues = make(map[string]chan bool)
+		d.enableQueues = make(map[string]chan func())
 	}
 	ch, ok := d.enableQueues[pname]
 	if ok {
 		return ch
 	}
-	ch = make(chan bool, 16)
+	ch = make(chan func(), 16)
 	d.enableQueues[pname] = ch
-	go func() {
-		for enabled := range ch {
-			fn := d.cmdSetEnabled[pname]
-			if fn != nil {
-				fn(enabled)
+	d.workers.Go(func() { d.drainQueue(ch) })
+	return ch
+}
+
+// drainQueue applies queued enable/disable calls until the profile generation
+// ends; a job dequeued as the generation ends is dropped, not run.
+func (d *ntpFailoverPluginData) drainQueue(ch chan func()) {
+	for {
+		select {
+		case <-d.profileDone:
+			return
+		case fn := <-ch:
+			select {
+			case <-d.profileDone:
+				return
+			default:
+				fn()
 			}
 		}
-	}()
-	return ch
+	}
 }
 
 func onPTPConfigChangeNtpFailover(data *interface{}, nodeProfile *ptpv1.PtpProfile) error {
@@ -149,15 +166,14 @@ func processLogNtpFailover(data *interface{}, pname string, log string) string {
 		if pluginData.gnssFailover {
 			currentTime := time.Now()
 
-			if pname == ts2phcPname && ts2phcOffsetRegex.MatchString(log) {
-				pluginData.expiryTime = currentTime.Add(pluginData.ts2phcTolerance)
-			}
-
 			// Non-blocking: another ProcessLog may already be driving the FSM.
 			if !pluginData.pcfsmMutex.TryLock() {
 				return ret
 			}
 			defer pluginData.pcfsmMutex.Unlock()
+			if pname == ts2phcPname && ts2phcOffsetRegex.MatchString(log) {
+				pluginData.expiryTime = currentTime.Add(pluginData.ts2phcTolerance)
+			}
 		done:
 			for {
 				switch pluginData.pcfsmState {
@@ -240,11 +256,20 @@ func NtpFailover(name string) (*plugin.Plugin, *interface{}) {
 		OnPTPConfigChange:      onPTPConfigChangeNtpFailover,
 		RegisterEnableCallback: registerProcessNtpFailover,
 		ProcessLog:             processLogNtpFailover,
+		BindProfile: func(data *interface{}, done <-chan struct{}) func() {
+			d := (*data).(*ntpFailoverPluginData)
+			d.profileDone = done
+			d.gnssFailover = false
+			d.pcfsmState = pcsmsStartupDefault
+			clear(d.cmdSetEnabled)
+			clear(d.enableQueues)
+			return d.workers.Wait
+		},
 	}
 	pluginData := ntpFailoverPluginData{pcfsmState: pcsmsStartupDefault,
 		pcfsmMutex:    sync.Mutex{},
 		cmdSetEnabled: make(map[string]func(bool)),
-		enableQueues:  make(map[string]chan bool),
+		enableQueues:  make(map[string]chan func()),
 	}
 	var iface interface{} = &pluginData
 	return &_plugin, &iface

@@ -211,9 +211,9 @@ func TestProcessGNSSLines(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			var leapCh chan ublox.TimeLs
+			var leapCh chan leap.TimeLsIndication
 			if tt.wantTimeLs != nil {
-				leapCh = make(chan ublox.TimeLs, 1)
+				leapCh = make(chan leap.TimeLsIndication, 1)
 				leap.LeapMgr = &leap.LeapManager{UbloxLsInd: leapCh}
 				defer func() { leap.LeapMgr = nil }()
 			}
@@ -247,7 +247,7 @@ func TestProcessGNSSLines(t *testing.T) {
 			if tt.wantTimeLs != nil {
 				select {
 				case ts := <-leapCh:
-					assert.Equal(t, *tt.wantTimeLs, ts)
+					assert.Equal(t, *tt.wantTimeLs, ts.TimeLs)
 				default:
 					t.Error("expected TimeLs to be sent to leap.LeapMgr.UbloxLsInd but channel was empty")
 				}

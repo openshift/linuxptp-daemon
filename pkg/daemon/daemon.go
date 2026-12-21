@@ -3,7 +3,9 @@ package daemon
 import (
 	"bufio"
 	"cmp"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -17,7 +19,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -146,12 +147,14 @@ func dialSocket() (net.Conn, error) {
 //
 // The live gate is reset earlier in applyNodePTPProfiles (before processes start)
 // so that socket-writers block until the next /emit-logs (replay) completes.
-func (dn *Daemon) sendSidecarRestart() error {
-	c, err := net.Dial("unix", eventSocket)
+func (dn *Daemon) sendSidecarRestart(ctx context.Context) error {
+	dialer := net.Dialer{Timeout: socketDialTimeout}
+	c, err := dialer.DialContext(ctx, "unix", eventSocket)
 	if err != nil {
 		return err
 	}
 	defer c.Close()
+	_ = c.SetWriteDeadline(time.Now().Add(socketDialTimeout))
 
 	if _, err = fmt.Fprintf(c, "CMD RESTART\n"); err != nil {
 		return err
@@ -165,10 +168,15 @@ func (dn *Daemon) sendSidecarRestart() error {
 // Processes in ProcessManager will be started
 // or stopped simultaneously.
 type ProcessManager struct {
+	ctx             context.Context
+	cancel          context.CancelFunc
+	liveGate        *liveGate
+	workMu          sync.Mutex
+	work            sync.WaitGroup
+	waitPlugins     func()
 	process         []*ptpProcess
 	eventChannel    chan event.Event
 	ptpEventHandler *event.EventHandler
-	daemon          *Daemon
 }
 
 // findProcessesByName returns a list of processes with the given name
@@ -216,7 +224,7 @@ func (p *ProcessManager) SetTestData(name, msgTag string, ifaces config.IFaces) 
 		return
 	}
 	eventChannel := make(chan event.Event)
-	closeManager := make(chan bool)
+	closeManager := make(chan struct{})
 	p.process[0].name = name
 	p.process[0].messageTag = msgTag
 	p.process[0].ifaces = ifaces
@@ -329,9 +337,10 @@ type ptpProcess struct {
 	configName            string
 	messageTag            string
 	eventCh               chan event.Event
-	exitCh                chan bool
 	execMutex             sync.Mutex
 	stopped               bool
+	runCancel             context.CancelFunc
+	restartPending        bool
 	logFilters            []*logfilter.LogFilter // List of filters to apply to logs
 	cmd                   *exec.Cmd
 	depProcess            []process // these are list of dependent process which needs to be started/stopped if the parent process is starts/stops
@@ -347,7 +356,7 @@ type ptpProcess struct {
 	GrandmasterClockClass uint8
 	handler               *event.EventHandler
 	dn                    *Daemon
-	cmdSetEnabledMutex    sync.Mutex
+	generation            *ProcessManager
 	tbcStateDetector      *hardwareconfig.PTPStateDetector // Cached PTP state detector instance
 	offset                float64
 	skipInitialStartup    string
@@ -360,14 +369,6 @@ func (p *ptpProcess) Stopped() bool {
 	return me
 }
 
-func (p *ptpProcess) getAndSetStopped(val bool) bool {
-	p.execMutex.Lock()
-	ret := p.stopped
-	p.stopped = val
-	p.execMutex.Unlock()
-	return ret
-}
-
 func (p *ptpProcess) startCmd(cmd *exec.Cmd) (bool, error) {
 	p.execMutex.Lock()
 	defer p.execMutex.Unlock()
@@ -378,20 +379,38 @@ func (p *ptpProcess) startCmd(cmd *exec.Cmd) (bool, error) {
 	return true, cmd.Start()
 }
 
-func (p *ptpProcess) stopCmd() (*exec.Cmd, bool) {
+func (p *ptpProcess) startupDelayed() bool {
 	p.execMutex.Lock()
 	defer p.execMutex.Unlock()
-	if p.cmd == nil || p.stopped {
-		return p.cmd, false
-	}
-	p.stopped = true
-	return p.cmd, true
+	return p.skipInitialStartup != ""
 }
 
-func (p *ptpProcess) setStopped(val bool) {
+func (p *ptpProcess) releaseStartup() {
 	p.execMutex.Lock()
-	p.stopped = val
+	p.skipInitialStartup = ""
 	p.execMutex.Unlock()
+}
+
+func (p *ptpProcess) setCollectedMetrics() {
+	p.execMutex.Lock()
+	p.hasCollectedMetrics = true
+	p.execMutex.Unlock()
+}
+
+func (p *ptpProcess) getConn() net.Conn {
+	p.execMutex.Lock()
+	defer p.execMutex.Unlock()
+	return p.c
+}
+
+func (p *ptpProcess) setConn(c net.Conn) {
+	p.execMutex.Lock()
+	old := p.c
+	p.c = c
+	p.execMutex.Unlock()
+	if old != nil {
+		_ = old.Close()
+	}
 }
 
 type liveGate struct {
@@ -431,17 +450,31 @@ var liveGateTimeout = 60 * time.Second
 
 // Wait blocks until the gate opens or a safety timeout expires.
 func (l *liveGate) Wait(timeout time.Duration) {
+	l.wait(context.Background(), timeout)
+}
+
+func (l *liveGate) wait(ctx context.Context, timeout time.Duration) bool {
 	l.lock.RLock()
-	defer l.lock.RUnlock()
-	if l.c == nil {
-		return
+	c := l.c
+	l.lock.RUnlock()
+	if c == nil {
+		return true
 	}
 	select {
-	case <-l.c:
+	case <-c:
 		glog.V(14).Info("waitForLiveGate: gate opened, proceeding")
 	case <-time.After(timeout):
 		glog.Warning("liveGate: timeout after 60s, proceeding without replay guarantee")
+	case <-ctx.Done():
+		return false
 	}
+	return true
+}
+
+// Called by scanners, whose generation remains installed until they have joined.
+func (dn *Daemon) generationCanceled() bool {
+	pm := dn.processManager
+	return pm != nil && pm.ctx != nil && pm.ctx.Err() != nil
 }
 
 // Daemon is the main structure for linuxptp instance.
@@ -458,8 +491,13 @@ type Daemon struct {
 
 	ptpUpdate *LinuxPTPConfUpdate
 
-	processManager *ProcessManager
-	readyTracker   *ReadyTracker
+	processManager         *ProcessManager
+	readyTracker           *ReadyTracker
+	applyMu                sync.Mutex
+	generationMu           sync.Mutex
+	hardwareUpdatesPending int  // protected by generationMu
+	hwUpdateFailed         bool // protected by applyMu
+	retiring               <-chan struct{}
 
 	hwconfigs   *[]ptpv1.HwConfig
 	hwconfigsMu sync.Mutex // protects hwconfigs from concurrent GPSD goroutine writes
@@ -467,7 +505,7 @@ type Daemon struct {
 	// Hardware config manager handles hardware configurations from HardwareConfig CRs
 	hardwareConfigManager *hardwareconfig.HardwareConfigManager
 
-	refreshNodePtpDevice *bool
+	refreshNodePtpDevice atomic.Bool
 
 	// channel ensure LinuxPTP.Run() exit when main function exits.
 	// stopCh is created by main function and passed by Daemon via NewLinuxPTP()
@@ -480,11 +518,6 @@ type Daemon struct {
 	saFileWatcher  *fsnotify.Watcher
 	ptpClient      *ptpclient.Clientset
 	unknownPlugins []string
-
-	// liveGate blocks ptp4l process connections from writing to the event
-	// socket until the replay (/emit-logs) completes. This ensures CEP
-	// processes replay state before any live data arrives.
-	liveGate *liveGate
 
 	delayedPhc2sys        atomic.Bool
 	delayedTs2phc         atomic.Bool
@@ -502,7 +535,37 @@ type initialStateSyncer interface{ SyncInitialState() }
 // into the running daemon. The daemon forwards the update to its
 // HardwareConfigManager which resolves and caches DPLL/sysfs commands.
 func (dn *Daemon) UpdateHardwareConfig(hwConfigs []ptpv2alpha1.HardwareConfig) error {
-	return dn.hardwareConfigManager.UpdateHardwareConfig(hwConfigs)
+	dn.generationMu.Lock()
+	dn.hardwareUpdatesPending++
+	if pm := dn.processManager; pm != nil && pm.cancel != nil {
+		pm.cancel()
+	}
+	dn.generationMu.Unlock()
+	dn.applyMu.Lock()
+	defer dn.applyMu.Unlock()
+	dn.generationMu.Lock()
+	dn.hardwareUpdatesPending--
+	dn.generationMu.Unlock()
+	if dn.shutdownRequested() {
+		return context.Canceled
+	}
+	dn.hwUpdateFailed = true
+	if err := dn.retireProfile(); err != nil {
+		return err
+	}
+	if dn.shutdownRequested() {
+		return context.Canceled
+	}
+	dn.setHardwareProfileSnapshot(dn.ptpUpdate.profilesSnapshot())
+	snapshot := make([]ptpv2alpha1.HardwareConfig, len(hwConfigs))
+	for i := range hwConfigs {
+		hwConfigs[i].DeepCopyInto(&snapshot[i])
+	}
+	if err := dn.hardwareConfigManager.UpdateHardwareConfig(snapshot); err != nil {
+		return err
+	}
+	dn.hwUpdateFailed = false
+	return nil
 }
 
 // GetCurrentHardwareConfigs implements controller.HardwareConfigUpdateHandler.
@@ -615,8 +678,6 @@ func New(
 	stopCh <-chan struct{},
 	plugins []string,
 	hwconfigs *[]ptpv1.HwConfig,
-	refreshNodePtpDevice *bool,
-	closeManager chan bool,
 	pmcPollInterval int,
 	tracker *ReadyTracker,
 ) *Daemon {
@@ -625,13 +686,6 @@ func New(
 	}
 	InitializeOffsetMaps()
 	pluginManager, unknownPlugins := registerPlugins(plugins)
-	eventChannel := make(chan event.Event, 100)
-	pm := &ProcessManager{
-		process:         nil,
-		eventChannel:    eventChannel,
-		ptpEventHandler: event.Init(nodeName, stdoutToSocket, eventSocket, eventChannel, closeManager, Offset, ClockState, ClockClassMetrics),
-	}
-	tracker.processManager = pm
 
 	// Initialize fsnotify watcher for sa_file change detection
 	saFileWatch, err := fsnotify.NewWatcher()
@@ -653,26 +707,27 @@ func New(
 	}
 
 	dn := &Daemon{
-		nodeName:             nodeName,
-		namespace:            namespace,
-		stdoutToSocket:       stdoutToSocket,
-		kubeClient:           kubeClient,
-		ptpClient:            ptpClient,
-		ptpUpdate:            ptpUpdate,
-		pluginManager:        pluginManager,
-		unknownPlugins:       unknownPlugins,
-		hwconfigs:            hwconfigs,
-		interfaceResolver:    ptpnetwork.NewInterfaceResolver(),
-		refreshNodePtpDevice: refreshNodePtpDevice,
-		pmcPollInterval:      pmcPollInterval,
-		processManager:       pm,
-		readyTracker:         tracker,
-		stopCh:               stopCh,
-		saFileWatcher:        saFileWatch,
-		liveGate:             &liveGate{},
+		nodeName:          nodeName,
+		namespace:         namespace,
+		stdoutToSocket:    stdoutToSocket,
+		kubeClient:        kubeClient,
+		ptpClient:         ptpClient,
+		ptpUpdate:         ptpUpdate,
+		pluginManager:     pluginManager,
+		unknownPlugins:    unknownPlugins,
+		hwconfigs:         hwconfigs,
+		interfaceResolver: ptpnetwork.NewInterfaceResolver(),
+		pmcPollInterval:   pmcPollInterval,
+		readyTracker:      tracker,
+		stopCh:            stopCh,
+		saFileWatcher:     saFileWatch,
 	}
 	dn.hardwareConfigManager = hardwareconfig.NewHardwareConfigManager(kubeClient, namespace, dn.interfaceResolver)
-	pm.daemon = dn
+	// Own the initial device discovery even if no profile has been selected yet.
+	if pm, err := dn.newProfileGeneration(); err == nil {
+		tracker.setProcessManager(pm)
+	}
+	dn.refreshNodePtpDevice.Store(true)
 	return dn
 }
 
@@ -683,7 +738,11 @@ func New(
 // Both trigger applyNodePTPProfiles() which restarts PTP processes WITHOUT restarting the pod
 func (dn *Daemon) Run() {
 	glog.Info("Daemon Run() started, waiting for configuration updates...")
-	go dn.processManager.ptpEventHandler.ProcessEvents()
+	// The main loop may be inside a cancellable startup when shutdown arrives.
+	go func() {
+		<-dn.stopCh
+		dn.cancelGeneration()
+	}()
 
 	// Setup fsnotify channels (may be nil if watcher initialization failed)
 	var saFilesWatcherEventCh chan fsnotify.Event
@@ -748,7 +807,7 @@ func (dn *Daemon) Run() {
 			}
 			glog.Errorf("fsnotify watcher error: %v", err)
 		case <-dn.stopCh:
-			dn.stopAllProcesses()
+			dn.shutdown()
 			glog.Infof("linuxPTP stop signal received, existing..")
 			return
 		}
@@ -777,12 +836,6 @@ func printWhenNotEmpty(output string) {
 }
 
 // SetProcessManager in tests
-func (dn *Daemon) SetProcessManager(p *ProcessManager) {
-	dn.processManager = p
-	p.daemon = dn
-	dn.readyTracker.processManager = p
-}
-
 // Delete all socket and config files
 func (dn *Daemon) cleanupTempFiles() error {
 	glog.Infof("Cleaning up temporary files")
@@ -801,32 +854,38 @@ func (dn *Daemon) cleanupTempFiles() error {
 	return nil
 }
 
-func (dn *Daemon) applyNodePTPProfiles() error {
-	dn.readyTracker.setConfig(false)
-
-	glog.Infof("in applyNodePTPProfiles - starting to apply %d node profiles", len(dn.ptpUpdate.NodeProfiles))
-
-	// Suppress T-BC FSM updates during teardown/restart so in-flight DPLL
-	// events after ts2phc Reset cannot emit LOCKED→HOLDOVER / T-BC-STATUS s1.
-	if dn.processManager != nil && dn.processManager.ptpEventHandler != nil {
-		dn.processManager.ptpEventHandler.SetApplying(true)
-		defer dn.processManager.ptpEventHandler.SetApplying(false)
+func (dn *Daemon) applyNodePTPProfiles() (applyErr error) {
+	dn.applyMu.Lock()
+	defer dn.applyMu.Unlock()
+	if dn.hwUpdateFailed {
+		return errors.New("PTP apply blocked until HardwareConfig update succeeds")
 	}
-
-	dn.stopAllProcesses()
-	// All process should have been stopped,
-	// clear process in process manager.
-	// Assigning processManager.process to nil releases
-	// the underlying slice to the garbage
-	// collector (assuming there are no other
-	// references).
-	dn.processManager.process = nil
+	if dn.shutdownRequested() {
+		return context.Canceled
+	}
+	if err := dn.retireProfile(); err != nil {
+		return err
+	}
+	pm, err := dn.newProfileGeneration()
+	if err != nil {
+		return err
+	}
+	dn.refreshNodePtpDevice.Store(false)
+	installed := false
+	defer func() {
+		if !installed {
+			applyErr = errors.Join(applyErr, dn.retireProfile())
+		}
+	}()
+	profiles := dn.ptpUpdate.profilesSnapshot()
+	glog.Infof("Applying %d node profiles", len(profiles))
 
 	// Purge the alias store so stale interface→PHC mappings from a previous
 	// config application do not persist. All interfaces will be re-registered
 	// by RenderPtp4lConf (and getInterfacesFromHardwareConfig) below before
 	// any event processing restarts.
 	alias.ClearAliases()
+	InitializeOffsetMaps()
 
 	// All configs will be rebuild, and sockets recreated, so they can all be deleted
 	_ = dn.cleanupTempFiles()
@@ -842,7 +901,7 @@ func (dn *Daemon) applyNodePTPProfiles() error {
 
 	glog.Infof("updating NodePTPProfiles to:")
 	runID := 0
-	slices.SortFunc(dn.ptpUpdate.NodeProfiles, func(a, b ptpv1.PtpProfile) int {
+	slices.SortFunc(profiles, func(a, b ptpv1.PtpProfile) int {
 		aHasPhc2sysOpts := a.Phc2sysOpts != nil && *a.Phc2sysOpts != ""
 		bHasPhc2sysOpts := b.Phc2sysOpts != nil && *b.Phc2sysOpts != ""
 		// sorted in ascending order
@@ -855,29 +914,16 @@ func (dn *Daemon) applyNodePTPProfiles() error {
 		return cmp.Compare(*a.Name, *b.Name)
 	})
 
-	relations := reconcileRelatedProfiles(dn.ptpUpdate.NodeProfiles)
-
-	// Update PtpConfig in hardware config manager for clock chain resolution
-	// This is done after sorting and reconciliation to ensure we use the same
-	// processed profiles that will actually be applied. The NodeProfiles are already
-	// filtered to be relevant for this node by calculateNodeProfiles in the controller.
-	if len(dn.ptpUpdate.NodeProfiles) > 0 {
-		ptpConfig := &ptpv1.PtpConfig{
-			Spec: ptpv1.PtpConfigSpec{
-				Profile: dn.ptpUpdate.NodeProfiles,
-			},
-		}
-		dn.hardwareConfigManager.SetPtpConfig(ptpConfig)
-		glog.Infof("Updated PtpConfig in hardware config manager with %d profiles (after sorting and reconciliation)", len(dn.ptpUpdate.NodeProfiles))
-	}
-	// Refresh interface resolver so RHEL 10 npN name mapping uses current system state
-	if err := dn.interfaceResolver.Refresh(); err != nil {
-		glog.Warningf("Failed to refresh interface resolver, name resolution may use stale data: %v", err)
-	}
+	relations := reconcileRelatedProfiles(profiles)
+	dn.setHardwareProfileSnapshot(profiles)
+	pm.waitPlugins = dn.pluginManager.BindProfile(pm.ctx.Done())
 
 	// TODO: resolve clock IDs, clockType, leadingInterface and upstreamPort from hardware config
 	// (needed to keep code compatibility elsewhere and allow it to work both with hardware config and plugins)
-	for _, profile := range dn.ptpUpdate.NodeProfiles {
+	for _, profile := range profiles {
+		if err := pm.ctx.Err(); err != nil {
+			return err
+		}
 		glog.Infof("Processing profile: %s", *profile.Name)
 
 		// Log profile details for debugging
@@ -899,10 +945,11 @@ func (dn *Daemon) applyNodePTPProfiles() error {
 			glog.Infof("Profile %s chronydOpts: %s", *profile.Name, *profile.ChronydOpts)
 		}
 		if controlledID, ok := relations[*profile.Name]; ok {
+			if profile.PtpSettings == nil {
+				profile.PtpSettings = make(map[string]string)
+			}
 			profile.PtpSettings["controlledId"] = strconv.Itoa(controlledID)
 		}
-
-		dn.interfaceResolver.ResolveProfileInterfaces(&profile)
 
 		glog.Infof("Calling applyNodePtpProfile for profile %s with runID %d", *profile.Name, runID)
 		err := dn.applyNodePtpProfile(runID, &profile)
@@ -914,25 +961,40 @@ func (dn *Daemon) applyNodePTPProfiles() error {
 		runID++
 	}
 
-	glog.Infof("All profiles applied, starting %d processes", len(dn.processManager.process))
-	// Reset the live gate BEFORE starting processes so that socket-writers
-	// block until /emit-logs completes replay after the sidecar restart.
-	dn.liveGate.Reset()
-	// Start all the process
-	for _, p := range dn.processManager.process {
+	glog.Infof("All profiles applied, starting %d processes", len(pm.process))
+	// Arm gates before any scanner can report the first qualifying sample.
+	dn.delayedPhc2sys.Store(false)
+	dn.delayedTs2phc.Store(false)
+	dn.ts2phcSourceQualified.Store(false)
+	for _, p := range pm.process {
+		p.eventCh = pm.eventChannel
+		if p.skipInitialStartup != "" {
+			switch p.name {
+			case phc2sysProcessName:
+				dn.delayedPhc2sys.Store(true)
+			case ts2phcProcessName:
+				dn.delayedTs2phc.Store(true)
+			}
+		}
+	}
+	if lm := leap.LeapMgr; lm != nil {
+		lm.BindProfile(pm.ctx.Done())
+	}
+	dn.readyTracker.setProcessManager(pm)
+	pm.startWork(pm.ptpEventHandler.ProcessEvents)
+	// Bring dependencies up before any scanner can release a delayed process.
+	for _, p := range pm.process {
 		if p != nil {
-			p.eventCh = dn.processManager.eventChannel
 			for _, d := range p.depProcess {
 				if d != nil {
-					time.Sleep(3 * time.Second)
-					glog.Infof("Starting %s", d.Name())
-					go d.CmdRun(false)
-					time.Sleep(3 * time.Second)
-					dn.pluginManager.AfterRunPTPCommand(&p.nodeProfile, d.Name())
+					if !waitContext(pm.ctx, 3*time.Second) {
+						return pm.ctx.Err()
+					}
+					context.AfterFunc(pm.ctx, d.CmdStop)
 					d.MonitorProcess(config.ProcessConfig{
 						ClockType:    p.clockType,
 						ConfigName:   p.configName,
-						EventChannel: dn.processManager.eventChannel,
+						EventChannel: pm.eventChannel,
 						GMThreshold: config.Threshold{
 							Max:             p.ptpClockThreshold.MaxOffsetThreshold,
 							Min:             p.ptpClockThreshold.MinOffsetThreshold,
@@ -940,6 +1002,12 @@ func (dn *Daemon) applyNodePTPProfiles() error {
 						},
 						InitialPTPState: event.PTP_FREERUN,
 					})
+					glog.Infof("Starting %s", d.Name())
+					pm.startWork(func() { d.CmdRun(false) })
+					if !waitContext(pm.ctx, 3*time.Second) {
+						return pm.ctx.Err()
+					}
+					dn.pluginManager.AfterRunPTPCommand(&p.nodeProfile, d.Name())
 					// Pre-populate event state immediately after the EventChannel
 					// is set up so that hardware-slaved DPLLs (e.g. E830 CF) are
 					// present in the event data before the async monitoring goroutine
@@ -950,35 +1018,33 @@ func (dn *Daemon) applyNodePTPProfiles() error {
 					glog.Infof("enabling dep process %s with Max %d Min %d Holdover %d", d.Name(), p.ptpClockThreshold.MaxOffsetThreshold, p.ptpClockThreshold.MinOffsetThreshold, p.ptpClockThreshold.HoldOverTimeout)
 				}
 			}
-			if p.skipInitialStartup != "" {
-				glog.Infof("Delaying %s startup: %s", p.name, p.skipInitialStartup)
-				continue
-			}
-			go p.cmdRun(dn.stdoutToSocket, &dn.pluginManager)
-			dn.pluginManager.AfterRunPTPCommand(&p.nodeProfile, p.name)
 		}
 	}
-	// Arm delayed-startup flags now that the startup loop is complete.
-	// Keeping them false during the loop ensures release handlers cannot
-	// clear skipInitialStartup and race with the loop's skip check.
-	for _, p := range dn.processManager.process {
-		if p == nil || p.skipInitialStartup == "" {
-			continue
-		}
-		switch p.name {
-		case phc2sysProcessName:
-			dn.delayedPhc2sys.Store(true)
-		case ts2phcProcessName:
-			dn.delayedTs2phc.Store(true)
+	for _, p := range pm.process {
+		if p != nil {
+			if err := pm.ctx.Err(); err != nil {
+				return err
+			}
+			if p.startupDelayed() {
+				glog.Infof("Delaying %s startup", p.name)
+				continue
+			}
+			if p.cmdStart(dn.stdoutToSocket, &dn.pluginManager) && pm.ctx.Err() == nil {
+				dn.pluginManager.AfterRunPTPCommand(&p.nodeProfile, p.name)
+			}
 		}
 	}
 	dn.hwconfigsMu.Lock()
 	dn.pluginManager.PopulateHwConfig(dn.hwconfigs)
 	dn.hwconfigsMu.Unlock()
-	*dn.refreshNodePtpDevice = true
+	if err := pm.ctx.Err(); err != nil {
+		return err
+	}
+	dn.refreshNodePtpDevice.Store(true)
 	dn.readyTracker.setConfig(true)
+	installed = true
 	if dn.stdoutToSocket {
-		return dn.sendSidecarRestart()
+		return dn.sendSidecarRestart(pm.ctx)
 	}
 	return nil
 }
@@ -1119,6 +1185,9 @@ func (dn *Daemon) applyNodePtpProfile(runID int, nodeProfile *ptpv1.PtpProfile) 
 	}
 
 	for _, pProcess := range ptpProcesses {
+		if pm := dn.processManager; pm.ctx != nil && pm.ctx.Err() != nil {
+			return pm.ctx.Err()
+		}
 		controlledConfigFile := ""
 		switch pProcess {
 		case ptp4lProcessName:
@@ -1261,7 +1330,6 @@ func (dn *Daemon) applyNodePtpProfile(runID int, nodeProfile *ptpv1.PtpProfile) 
 			processSocketPath: socketPath,
 			configName:        configFile,
 			messageTag:        messageTag,
-			exitCh:            make(chan bool),
 			stopped:           true,
 			logFilters:        logfilter.GetLogFilters(pProcess, messageTag, (*nodeProfile).PtpSettings),
 			cmd:               cmd,
@@ -1276,8 +1344,9 @@ func (dn *Daemon) applyNodePtpProfile(runID int, nodeProfile *ptpv1.PtpProfile) 
 				ttPortsConfigFile: controlledConfigFile, trPortsConfigFile: configFile,
 				lastReportedState: event.PTP_NOTSET, lastAppliedState: event.PTP_NOTSET, offsetFilter: nil,
 			},
-			handler: dn.processManager.ptpEventHandler,
-			dn:      dn,
+			handler:    dn.processManager.ptpEventHandler,
+			dn:         dn,
+			generation: dn.processManager,
 		}
 
 		if pProcess == ptp4lProcessName {
@@ -1398,7 +1467,7 @@ func (dn *Daemon) applyNodePtpProfile(runID int, nodeProfile *ptpv1.PtpProfile) 
 					gmInterface:   gmInterface,
 					stopped:       false,
 					messageTag:    messageTag,
-					ublxTool:      nil,
+					profileDone:   dn.processManager.done(),
 					gnssInitCmds:  gnssInitCmds,
 					gnssResultsFn: gnssResultsFn,
 				}
@@ -1850,17 +1919,25 @@ func (p *ptpProcess) processOutput(output string, pm *plugin.PluginManager, prof
 // runScanner reads process stdout without delay so the pipe never backs
 // up, processes each line, and pushes the result to lineCh for the
 // socket-writer. It closes lineCh when the scanner finishes.
-func (p *ptpProcess) runScanner(cmdReader io.Reader, lineCh chan<- string, pm *plugin.PluginManager, profileClockType string) {
+func (p *ptpProcess) runScanner(ctx context.Context, cmdReader io.Reader, lineCh chan<- string, pm *plugin.PluginManager, profileClockType string) {
 	scanner := bufio.NewScanner(cmdReader)
-	for scanner.Scan() {
+	for ctx.Err() == nil && scanner.Scan() {
+		if ctx.Err() != nil {
+			break
+		}
 		output := p.processOutput(scanner.Text(), pm, profileClockType)
+		if lineCh == nil {
+			continue
+		}
 		select {
 		case lineCh <- output:
 		default:
 			glog.Warning("liveGate: lineCh full, dropping line for socket forwarding")
 		}
 	}
-	close(lineCh)
+	if lineCh != nil {
+		close(lineCh)
+	}
 }
 
 func (p *ptpProcess) drainBufferedLines(lineCh <-chan string) (int, bool) {
@@ -1872,7 +1949,7 @@ func (p *ptpProcess) drainBufferedLines(lineCh <-chan string) (int, bool) {
 				return drained, true
 			}
 			if p.name == phc2sysProcessName && len(p.haProfile) > 0 {
-				p.announceHAFailOver(p.c, output)
+				p.announceHAFailOver(p.getConn(), output)
 			}
 			drained++
 		default:
@@ -1884,85 +1961,112 @@ func (p *ptpProcess) drainBufferedLines(lineCh <-chan string) (int, bool) {
 // runSocketWriter connects to the event socket, waits for the live gate
 // (replay) to complete, drains stale lines, then forwards live lines to
 // CEP. On write failure it reconnects automatically.
-func (p *ptpProcess) runSocketWriter(lineCh <-chan string, doneCh chan<- struct{}) {
-	var err error
-connect:
-	glog.V(14).Infof("socket-writer[%s]: attempting dial to event socket", p.name)
-	select {
-	case <-p.exitCh:
-		glog.V(14).Infof("socket-writer[%s]: exitCh during dial, returning", p.name)
-		doneCh <- struct{}{}
-		return
-	default:
-		p.c, err = dialSocket()
-		if err != nil {
-			glog.V(14).Infof("socket-writer[%s]: dial failed: %v, retrying", p.name, err)
-			goto connect
+func (p *ptpProcess) runSocketWriter(ctx context.Context, lineCh <-chan string, scanDone <-chan struct{}) {
+	dialer := net.Dialer{Timeout: socketDialTimeout}
+	for ctx.Err() == nil {
+		select {
+		case <-scanDone:
+			return
+		default:
 		}
-	}
-	glog.V(14).Infof("socket-writer[%s]: dial succeeded, waiting for liveGate", p.name)
-	p.dn.liveGate.Wait(liveGateTimeout)
-	glog.V(14).Infof("socket-writer[%s]: liveGate passed, sending LIVE_START", p.name)
-	if _, err2 := fmt.Fprintf(p.c, "%s\n", liveStartCommand); err2 != nil {
-		glog.Errorf("failed to write LIVE_START marker: %v", err2)
-		goto connect
-	}
-	glog.V(14).Infof("socket-writer[%s]: LIVE_START sent, draining stale buffer", p.name)
-	{
-		drained, closed := p.drainBufferedLines(lineCh)
-		if closed {
-			glog.V(14).Infof("socket-writer[%s]: lineCh closed during drain", p.name)
-			doneCh <- struct{}{}
+		c, err := dialer.DialContext(ctx, "unix", eventSocket)
+		if err != nil {
+			if !waitContext(ctx, connectionRetryInterval) {
+				return
+			}
+			continue
+		}
+		p.setConn(c)
+		if !p.generation.liveGate.wait(ctx, liveGateTimeout) || ctx.Err() != nil {
 			return
 		}
-		glog.V(14).Infof("socket-writer[%s]: drained %d stale lines, sending processStatus UP", p.name, drained)
-	}
-
-	processStatus(p.c, p.name, p.messageTag, PtpProcessUp)
-	for _, d := range p.depProcess {
-		if d != nil {
-			d.ProcessStatus(p.c, PtpProcessUp)
+		_ = c.SetWriteDeadline(time.Now().Add(socketDialTimeout))
+		if _, err := fmt.Fprintf(c, "%s\n", liveStartCommand); err != nil {
+			glog.Errorf("failed to write LIVE_START marker: %v", err)
+			continue
 		}
-	}
-	glog.V(14).Infof("socket-writer[%s]: starting line forwarding loop", p.name)
-
-	for output := range lineCh {
-		if p.name == phc2sysProcessName && len(p.haProfile) > 0 {
-			p.announceHAFailOver(p.c, output)
+		if _, closed := p.drainBufferedLines(lineCh); closed {
+			return
 		}
-		line := removeMessageSuffix(output) + "\n"
-		_, err2 := p.c.Write([]byte(line))
-		if err2 != nil {
-			glog.Errorf("socket-writer[%s]: write error: %v, reconnecting. line=%s", p.name, err2, output)
-			goto connect
+		processStatus(c, p.name, p.messageTag, PtpProcessUp)
+		for _, d := range p.depProcess {
+			d.ProcessStatus(c, PtpProcessUp)
 		}
+		if p.forwardSocketLines(ctx, c, lineCh) {
+			return
+		}
+		p.setConn(nil)
 	}
-	glog.V(14).Infof("socket-writer[%s]: lineCh closed, forwarding done", p.name)
-	doneCh <- struct{}{}
 }
 
-func (p *ptpProcess) cmdRun(stdoutToSocket bool, pm *plugin.PluginManager) {
-	cmd := p.cmd
-	stopped := p.getAndSetStopped(false)
-	if !stopped {
-		glog.Infof("%s is already running", p.name)
-		return
-	}
-	doneCh := make(chan struct{})
-	defer func() {
-		if stdoutToSocket && p.c != nil {
-			if err := p.c.Close(); err != nil {
-				glog.Errorf("closing connection returned error %s", err)
+// forwardSocketLines returns false on a write failure that should reconnect.
+func (p *ptpProcess) forwardSocketLines(ctx context.Context, c net.Conn, lines <-chan string) bool {
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+			return true
+		case output, ok := <-lines:
+			if !ok {
+				return true
+			}
+			_ = c.SetWriteDeadline(time.Now().Add(socketDialTimeout))
+			if p.name == phc2sysProcessName && len(p.haProfile) > 0 {
+				p.announceHAFailOver(c, output)
+			}
+			if _, err := fmt.Fprintln(c, removeMessageSuffix(output)); err != nil {
+				glog.Errorf("socket-writer[%s]: write error: %v, reconnecting", p.name, err)
+				return false
 			}
 		}
-		p.exitCh <- true
-	}()
+	}
+	return true
+}
 
+func (p *ptpProcess) cmdStart(stdoutToSocket bool, plugins *plugin.PluginManager) bool {
+	p.execMutex.Lock()
+	defer p.execMutex.Unlock()
+	if p.cmd == nil || p.skipInitialStartup != "" || p.generation == nil || p.generation.ctx == nil {
+		return false
+	}
+	if p.runCancel != nil {
+		p.restartPending = p.stopped
+		return false
+	}
+	return p.startRunLocked(stdoutToSocket, plugins)
+}
+
+// The reservation is made before the goroutine can race a stop.
+func (p *ptpProcess) startRunLocked(stdoutToSocket bool, plugins *plugin.PluginManager) bool {
+	if !p.generation.admit() {
+		return false
+	}
+	ctx, cancel := context.WithCancel(p.generation.ctx)
+	p.stopped = false
+	p.runCancel = cancel
+	args := p.cmd.Args
+	go func() {
+		defer p.generation.work.Done()
+		defer cancel()
+		p.cmdRun(ctx, args, stdoutToSocket, plugins)
+		p.execMutex.Lock()
+		defer p.execMutex.Unlock()
+		p.stopped = true
+		p.runCancel = nil
+		if p.restartPending {
+			p.restartPending = false
+			p.startRunLocked(stdoutToSocket, plugins)
+		}
+	}()
+	return true
+}
+
+func (p *ptpProcess) cmdRun(ctx context.Context, args []string, stdoutToSocket bool, pm *plugin.PluginManager) {
 	profileClockType, pctFound := p.nodeProfile.PtpSettings["clockType"]
 	if !pctFound {
 		profileClockType = string(event.ClockUnset)
 	}
-	for {
+	for ctx.Err() == nil {
+		cmd := profileCommand(ctx, args)
 		glog.Infof("Starting %s...", p.name)
 		glog.Infof("%s cmd: %+v", p.name, cmd)
 
@@ -1980,55 +2084,48 @@ func (p *ptpProcess) cmdRun(stdoutToSocket bool, pm *plugin.PluginManager) {
 			if startErr != nil {
 				glog.Errorf("CmdRun() error starting %s, will retry: %v", p.name, startErr)
 			} else {
+				stopReader := context.AfterFunc(ctx, func() { _ = cmdReader.Close() })
 				if !stdoutToSocket {
-					scanner := bufio.NewScanner(cmdReader)
 					processStatus(nil, p.name, p.messageTag, PtpProcessUp)
-					go func() {
-						for scanner.Scan() {
-							p.processOutput(scanner.Text(), pm, profileClockType)
-						}
-						doneCh <- struct{}{}
-					}()
+					p.runScanner(ctx, cmdReader, nil, pm, profileClockType)
 				} else {
 					lineCh := make(chan string, 256)
-					go p.runScanner(cmdReader, lineCh, pm, profileClockType)
-					go p.runSocketWriter(lineCh, doneCh)
+					scanDone, writerDone := make(chan struct{}), make(chan struct{})
+					go func() {
+						defer close(writerDone)
+						p.runSocketWriter(ctx, lineCh, scanDone)
+					}()
+					p.runScanner(ctx, cmdReader, lineCh, pm, profileClockType)
+					close(scanDone)
+					<-writerDone
 				}
-				<-doneCh
+				stopReader()
 				err = cmd.Wait()
 
 				glog.Infof("done waiting for %s...", p.name)
 				if err != nil {
 					glog.Errorf("CmdRun() error waiting for %s: %v", p.name, err)
 				}
-				if stdoutToSocket && p.c != nil {
-					glog.V(14).Infof("cmdRun[%s]: process ended, sending DOWN via socket", p.name)
-					processStatus(p.c, p.name, p.messageTag, PtpProcessDown)
-				} else {
-					glog.V(14).Infof("cmdRun[%s]: process ended, sending DOWN via prometheus", p.name)
-					processStatus(nil, p.name, p.messageTag, PtpProcessDown)
+				if p.generation.ctx.Err() == nil {
+					c := p.getConn()
+					if c != nil {
+						_ = c.SetWriteDeadline(time.Now().Add(socketDialTimeout))
+					}
+					processStatus(c, p.name, p.messageTag, PtpProcessDown)
+					p.updateGMStatusOnProcessDown(p.name)
 				}
-				p.updateGMStatusOnProcessDown(p.name)
+				p.setConn(nil)
 			}
+		} else {
+			_ = cmdReader.Close()
+			return
 		}
 
 		if profileClockType == TBC && p.name == ptp4lProcessName {
 			pm.AfterRunPTPCommand(&p.nodeProfile, "reset-to-default")
 		}
-		time.Sleep(connectionRetryInterval)
-		if p.Stopped() {
-			glog.Infof("Not recreating %s...", p.name)
-			break
-		} else {
-			glog.Infof("Recreating %s...", p.name)
-			newCmd := exec.Command(cmd.Args[0], cmd.Args[1:]...)
-			cmd = newCmd
-		}
-		if stdoutToSocket && p.c != nil {
-			glog.V(14).Infof("cmdRun[%s]: closing old socket connection before restart", p.name)
-			if err2 := p.c.Close(); err2 != nil {
-				glog.Errorf("closing connection returned error %s", err2)
-			}
+		if !waitContext(ctx, connectionRetryInterval) {
+			return
 		}
 	}
 }
@@ -2046,8 +2143,8 @@ func (p *ptpProcess) processPTPMetrics(output string) {
 		logEntry := synce.ParseLog(output)
 		p.ProcessSynceEvents(logEntry)
 	} else {
-		configName, source, ptpOffset, clockState, iface := extractMetrics(p.messageTag, p.name, p.ifaces, output, p.c == nil)
-		p.hasCollectedMetrics = true
+		configName, source, ptpOffset, clockState, iface := extractMetrics(p.messageTag, p.name, p.ifaces, output, p.getConn() == nil)
+		p.setCollectedMetrics()
 		p.offset = ptpOffset
 		if iface != "" { // for ptp4l/phc2sys this function only update metrics
 			var values map[event.ValueType]interface{}
@@ -2073,63 +2170,27 @@ func (p *ptpProcess) processPTPMetrics(output string) {
 	}
 }
 
-// cmdStop stops ptpProcess launched by cmdRun.
-// Only one caller owns the stop: stopCmd prevents concurrent waiters
-// on the unbuffered exitCh.
+// cmdStop cancels this run without waiting on its scanner. Retirement joins the run.
 func (p *ptpProcess) cmdStop() {
-	glog.Infof("stopping %s...", p.name)
-	cmd, stopping := p.stopCmd()
-	if cmd == nil {
-		glog.Infof("cmdStop is nil %s", p.name)
-		return
+	p.execMutex.Lock()
+	defer p.execMutex.Unlock()
+	p.stopped = true
+	p.restartPending = false
+	if p.runCancel != nil {
+		p.runCancel()
 	}
-	if !stopping {
-		glog.Infof("%s is already stopped", p.name)
-		return
-	}
-	glog.Infof("%s setStopped true", p.name)
-
-	if cmd.Process != nil {
-		glog.Infof("Sending TERM to (%s) PID: %d", p.name, cmd.Process.Pid)
-		err := cmd.Process.Signal(syscall.SIGTERM)
-		if err != nil {
-			// If the process is already terminated, we will get an error here
-			glog.Errorf("failed to send SIGTERM to %s (%d): %v", p.name, cmd.Process.Pid, err)
-			return
-		}
-	} else {
-		glog.Infof("not Sending TERM to (%s) which is nil", p.name)
-	}
-	<-p.exitCh
 }
 
 func (p *ptpProcess) cmdSetEnabled(enabled bool) {
 	glog.Infof("cmdSetEnabled %s set to %t", p.name, enabled)
 	switch p.name {
 	case chronydProcessName, phc2sysProcessName, ts2phcProcessName:
-		p.cmdSetEnabledMutex.Lock()
-		defer p.cmdSetEnabledMutex.Unlock()
 		if enabled {
-			// Respect the delayed-startup gate. ntpfailover may call enable during
-			// chronyd's first log line, long before PHC/UTC offset is ready; starting
-			// then makes phc2sys exit ("failed to get UTC offset") and cmdRun
-			// crash-loops it. Release paths (HandleDelayedPhc2sysStartup /
-			// TryReleaseDelayedTs2phc) clear skipInitialStartup before calling us.
-			if p.skipInitialStartup != "" {
-				glog.Infof("cmdSetEnabled %s deferred: %s", p.name, p.skipInitialStartup)
-				return
-			}
-			if p.Stopped() && p.cmd != nil {
-				cmd := p.cmd
-				newCmd := exec.Command(cmd.Args[0], cmd.Args[1:]...)
-				p.cmd = newCmd
-				go p.cmdRun(p.dn.stdoutToSocket, &p.dn.pluginManager)
+			if p.dn != nil {
+				p.cmdStart(p.dn.stdoutToSocket, &p.dn.pluginManager)
 			}
 		} else {
-			// Never block the caller on exitCh. ProcessLog (and thus ntpfailover)
-			// runs on the process stdout scanner; a synchronous cmdStop from that
-			// path deadlocks because exitCh is only signaled after the scanner ends.
-			go p.cmdStop()
+			p.cmdStop()
 		}
 	default:
 		glog.Warningf("cmdSetEnabled called for unhandled process %s", p.name)
@@ -2178,7 +2239,7 @@ func (p *ptpProcess) MonitorEvent(offset float64, clockState string) {
 
 // HandleDelayedPhc2sysStartup checks if phc2sys was delayed and if the current offset is within the 1s threshold, starts it.
 func (dn *Daemon) HandleDelayedPhc2sysStartup(source string, offset float64, profileName *string) {
-	if profileName == nil {
+	if profileName == nil || dn.generationCanceled() {
 		return
 	}
 	if !dn.delayedPhc2sys.Load() {
@@ -2191,7 +2252,7 @@ func (dn *Daemon) HandleDelayedPhc2sysStartup(source string, offset float64, pro
 			return
 		}
 		for _, proc := range dn.processManager.findProcessesByName(phc2sysProcessName) {
-			if proc.skipInitialStartup == "" || proc.nodeProfile.Name == nil {
+			if !proc.startupDelayed() || proc.nodeProfile.Name == nil {
 				continue
 			}
 			// Match if the reporting process is in the same profile as phc2sys,
@@ -2201,15 +2262,16 @@ func (dn *Daemon) HandleDelayedPhc2sysStartup(source string, offset float64, pro
 			_, linkedByHA := proc.haProfile[*profileName]
 			if *proc.nodeProfile.Name == *profileName || linkedByHA {
 				glog.Infof("%s offset is %f (sub-second); enabling %s", source, offset, proc.name)
-				proc.skipInitialStartup = ""
-				proc.cmdSetEnabled(true)
-				dn.pluginManager.AfterRunPTPCommand(&proc.nodeProfile, proc.name)
+				proc.releaseStartup()
+				if proc.cmdStart(dn.stdoutToSocket, &dn.pluginManager) {
+					dn.pluginManager.AfterRunPTPCommand(&proc.nodeProfile, proc.name)
+				}
 			}
 		}
 		// Only clear the daemon-wide flag once no phc2sys processes remain delayed.
 		phc2sysStillDelayed := false
 		for _, proc := range dn.processManager.findProcessesByName(phc2sysProcessName) {
-			if proc.skipInitialStartup != "" {
+			if proc.startupDelayed() {
 				phc2sysStillDelayed = true
 				break
 			}
@@ -2233,7 +2295,7 @@ func (dn *Daemon) NotifyTs2phcSourceQualified(profileName *string) {
 // TryReleaseDelayedTs2phc starts delayed T-BC ts2phc processes once the
 // DPLL-enable gate has fired and phc2sys (if present) is no longer delayed.
 func (dn *Daemon) TryReleaseDelayedTs2phc(profileName *string) {
-	if !dn.delayedTs2phc.Load() || !dn.ts2phcSourceQualified.Load() {
+	if dn.generationCanceled() || !dn.delayedTs2phc.Load() || !dn.ts2phcSourceQualified.Load() {
 		return
 	}
 	dn.delayedStartupMu.Lock()
@@ -2246,7 +2308,7 @@ func (dn *Daemon) TryReleaseDelayedTs2phc(profileName *string) {
 		return
 	}
 	for _, proc := range dn.processManager.findProcessesByName(ts2phcProcessName) {
-		if proc.skipInitialStartup == "" || proc.nodeProfile.Name == nil {
+		if !proc.startupDelayed() || proc.nodeProfile.Name == nil {
 			continue
 		}
 		if profileName != nil && *proc.nodeProfile.Name != *profileName {
@@ -2256,12 +2318,13 @@ func (dn *Daemon) TryReleaseDelayedTs2phc(profileName *string) {
 			}
 		}
 		glog.Infof("PTPSourceQualified (DPLL-enable) met; enabling %s", proc.name)
-		proc.skipInitialStartup = ""
-		proc.cmdSetEnabled(true)
-		dn.pluginManager.AfterRunPTPCommand(&proc.nodeProfile, proc.name)
+		proc.releaseStartup()
+		if proc.cmdStart(dn.stdoutToSocket, &dn.pluginManager) {
+			dn.pluginManager.AfterRunPTPCommand(&proc.nodeProfile, proc.name)
+		}
 	}
 	for _, proc := range dn.processManager.findProcessesByName(ts2phcProcessName) {
-		if proc.skipInitialStartup != "" {
+		if proc.startupDelayed() {
 			return
 		}
 	}
@@ -2272,7 +2335,7 @@ func (dn *Daemon) TryReleaseDelayedTs2phc(profileName *string) {
 // prevent ts2phc release. Caller must hold delayedStartupMu.
 func (dn *Daemon) phc2sysBlocksTs2phcLocked(profileName *string) bool {
 	for _, proc := range dn.processManager.findProcessesByName(phc2sysProcessName) {
-		if proc.skipInitialStartup == "" {
+		if !proc.startupDelayed() {
 			continue
 		}
 		if profileName == nil || proc.nodeProfile.Name == nil {
@@ -2334,7 +2397,7 @@ func (p *ptpProcess) ProcessTs2PhcEvents(ptpOffset float64, source string, iface
 		if iface != "" && iface != clockRealTime {
 			iface = alias.GetAlias(iface)
 		}
-		if p.c != nil {
+		if p.getConn() != nil {
 			return // no metrics when socket is used
 		}
 		switch ptpState {
@@ -2593,7 +2656,7 @@ func (p *ptpProcess) ProcessSynceEvents(logEntry synce.LogEntry) {
 					ExtendedSSM: 0,
 				})
 				state = sDeviceConfig.LastClockState
-				if p.c == nil { // only update metrics if no socket is used
+				if p.getConn() == nil { // only update metrics if no socket is used
 					UpdateSynceQLMetrics(syncEProcessName, p.configName, iface, sDeviceConfig.NetworkOption, sDeviceConfig.Name, "SSM", logEntry.QL)
 					UpdateSynceQLMetrics(syncEProcessName, p.configName, iface, sDeviceConfig.NetworkOption, sDeviceConfig.Name, "Extended SSM", synce.QL_DEFAULT_ENHSSM)
 					UpdateSynceClockQlMetrics(syncEProcessName, p.configName, iface, sDeviceConfig.NetworkOption, sDeviceConfig.Name, int(logEntry.QL)+int(synce.QL_DEFAULT_ENHSSM))
@@ -2621,7 +2684,7 @@ func (p *ptpProcess) ProcessSynceEvents(logEntry synce.LogEntry) {
 						ExtendedSSM: lastQLState.ExtendedSSM,
 						Priority:    0,
 					})
-					if p.c == nil {
+					if p.getConn() == nil {
 						UpdateSynceQLMetrics(syncEProcessName, p.configName, iface, sDeviceConfig.NetworkOption, sDeviceConfig.Name, "SSM", lastQLState.SSM)
 						UpdateSynceQLMetrics(syncEProcessName, p.configName, iface, sDeviceConfig.NetworkOption, sDeviceConfig.Name, "Extended SSM", logEntry.ExtQl)
 						UpdateSynceClockQlMetrics(syncEProcessName, p.configName, iface, sDeviceConfig.NetworkOption, sDeviceConfig.Name, int(lastQLState.SSM)+int(logEntry.ExtQl))
@@ -2685,41 +2748,6 @@ func (p *ptpProcess) SyncEDeviceByName(name string) *synce.Config {
 		}
 	}
 	return nil
-}
-
-func (dn *Daemon) stopAllProcesses() {
-	for _, p := range dn.processManager.process {
-		if p != nil {
-			glog.Infof("stopping process.... %s", p.name)
-			// Stop dependencies in reverse order first
-			if p.depProcess != nil {
-				for i := len(p.depProcess) - 1; i >= 0; i-- {
-					d := p.depProcess[i]
-					if d != nil {
-						glog.Infof("Stopping %s", d.Name())
-						d.CmdStop()
-						d = nil
-					}
-				}
-			}
-
-			// Stop parent process
-			glog.Infof("Stopping %s", p.name)
-			p.cmdStop()
-			p.depProcess = nil
-			p.hasCollectedMetrics = false
-
-			// Cleanup metrics
-			deleteMetrics(p.ifaces, p.haProfile, p.name, p.configName)
-
-			if p.name == syncEProcessName && p.syncERelations != nil {
-				deleteSyncEMetrics(p.name, p.configName, p.syncERelations)
-			}
-
-			glog.Infof("Stopped %s", p.name)
-			p = nil
-		}
-	}
 }
 
 func (p *ptpProcess) getPTPClockID() (string, error) {
