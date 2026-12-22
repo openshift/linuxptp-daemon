@@ -395,24 +395,30 @@ func getPERLAClockIDFromPinCache(cache *PinCache) (uint64, error) {
 	}
 
 	if cache != nil {
-		// Look for first pin with moduleName == "zl3073x"
-		for _, pinIndex := range []map[uint64]map[string]dpll.PinInfo{
-			cache.BoardLabelPins,
-			cache.PackageLabelPins,
-		} {
-			for clockID, pins := range pinIndex {
-				for _, pin := range pins {
-					if pin.ModuleName == "zl3073x" {
-						glog.Infof("PERLA workaround: Found zl3073x DPLL with clock ID %#x", clockID)
-						return clockID, nil
-					}
-				}
-			}
+		if clockID, found := cache.zl3073xClockID(); found {
+			glog.Infof("PERLA workaround: Found zl3073x DPLL with clock ID %#x", clockID)
+			return clockID, nil
 		}
 		glog.Warningf("PERLA workaround: No zl3073x DPLL found in pin cache, falling back to serial number approach")
 	}
 
 	return 0, fmt.Errorf("no zl3073x DPLL found in pin cache")
+}
+
+func (pc *PinCache) zl3073xClockID() (uint64, bool) {
+	if pc == nil {
+		return 0, false
+	}
+	for _, pinIndex := range []map[uint64]map[string]dpll.PinInfo{pc.BoardLabelPins, pc.PackageLabelPins} {
+		for clockID, pins := range pinIndex {
+			for _, pin := range pins {
+				if pin.ModuleName == "zl3073x" {
+					return clockID, true
+				}
+			}
+		}
+	}
+	return 0, false
 }
 
 // Clock ID resolution methods configurable via defaults.yaml clockIdTransformation.method
