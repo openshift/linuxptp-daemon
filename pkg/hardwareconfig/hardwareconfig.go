@@ -208,6 +208,7 @@ type enrichedHardwareConfig struct {
 //nolint:revive // Name is part of established API
 type HardwareConfigManager struct {
 	hardwareConfigs []enrichedHardwareConfig
+	oscillator      OscillatorInfo
 	pinCache        *PinCache
 	pinApplier      func([]dpll.PinParentDeviceCtl) error
 	sysfsWriter     func(string, string) error
@@ -2080,7 +2081,10 @@ func (hcm *HardwareConfigManager) GetHardwareConfigCount() int {
 
 // ClearHardwareConfigs clears all hardware configurations
 func (hcm *HardwareConfigManager) ClearHardwareConfigs() {
+	hcm.mu.Lock()
+	defer hcm.mu.Unlock()
 	hcm.hardwareConfigs = make([]enrichedHardwareConfig, 0)
+	hcm.oscillator = OscillatorInfo{}
 }
 
 // GetPTPStateDetector returns a PTP state detector for processing PTP events
@@ -2091,10 +2095,12 @@ func (hcm *HardwareConfigManager) GetPTPStateDetector() *PTPStateDetector {
 }
 
 func (hcm *HardwareConfigManager) setHardwareConfigs(hwConfigs []enrichedHardwareConfig) {
+	oscillator := discoverOscillator(hwConfigs, hcm.pinCache, oscillatorDriverDir)
 	// HardwareConfig updates and source-action snapshots share this cache.
 	hcm.mu.Lock()
 	defer hcm.mu.Unlock()
 	hcm.hardwareConfigs = hwConfigs
+	hcm.oscillator = oscillator
 	if !hcm.ready {
 		hcm.ready = true
 		if hcm.cond != nil {
