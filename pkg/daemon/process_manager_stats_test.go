@@ -204,6 +204,27 @@ type blockingStopProcess struct {
 	release chan struct{}
 }
 
+type lateMetricStopProcess struct{ stubProcess }
+
+func (p *lateMetricStopProcess) Stop() error {
+	UpdateProcessStatusMetrics("late-writer", "old.config", PtpProcessDown)
+	return p.stubProcess.Stop()
+}
+
+func TestRetirementClearsMetricsWrittenDuringStop(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	generation := &event.ProfileGeneration{GenerationID: 1, Context: ctx}
+	pm := &ProcessManager{process: []process.Process{&lateMetricStopProcess{stubProcess: stubProcess{name: "stopper"}}},
+		clockMgr: clockmgr.Init("test", nil, nil, nil, nil, nil)}
+	pm.installProfileGeneration(generation)
+	dn := &Daemon{profileGeneration: generation, cancelProfileGeneration: cancel, processManager: pm, readyTracker: &ReadyTracker{}}
+	t.Cleanup(func() { ProcessStatus.DeleteLabelValues("late-writer", NodeName, "old.config") })
+
+	require.NoError(t, dn.retireProfile())
+	require.False(t, ProcessStatus.DeleteLabelValues("late-writer", NodeName, "old.config"))
+}
+
 // Stop simulates a process whose shutdown is stuck.
 func (p *blockingStopProcess) Stop() error {
 	close(p.entered)

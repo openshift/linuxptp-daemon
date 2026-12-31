@@ -12,6 +12,7 @@ import (
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/addons/generic"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/clock"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/clockmgr"
+	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/config"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/event"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/ipc"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/parser"
@@ -1400,6 +1401,47 @@ func TestTBC_Ts2phcUnlocksThroughProcessManager(t *testing.T) {
 		realTs2phc.Conditions()[process.ActionStart].GetStatsRequests(),
 		"Incorrect stats requests",
 	)
+}
+
+func TestTBC_Ts2phcMarksLeadingNicAsPTPSource(t *testing.T) {
+	ct := NewCondiitonsTester(t, event.TBC, ptp4lConfig)
+	profileName := "test-tbc-dual-card"
+	profile := &ptpv1.PtpProfile{
+		Name: &profileName,
+		PtpSettings: map[string]string{
+			clockTypeSetting:   TBC,
+			"leadingInterface": "ens2f0np0",
+			"upstreamPort":     "ens2f0np0",
+		},
+		// Both cards are ts2phc.master 0: the leading card is disciplined by
+		// PTP, the follower by the leading card's 1PPS.
+		Ts2PhcConf: stringPtr("[global]\n[ens2f0np0]\nts2phc.master 0\n[ens3f0np0]\nts2phc.master 0\n"),
+		Ts2PhcOpts: stringPtr("-s"),
+	}
+	topology, err := NewProfileTopology([]ptpv1.PtpProfile{*profile})
+	require.NoError(t, err)
+
+	env := ct.Env(0, profile, event.TBC, &topology)
+	env.leadingNic = "ens2f0np0"
+	env.upstreamPorts = []string{"ens2f0np0"}
+
+	ts2phc, err := NewTs2phcProcess(env)
+	require.NoError(t, err)
+
+	var leading, follower *config.Iface
+	for i := range ts2phc.ifaces {
+		switch ts2phc.ifaces[i].Name {
+		case "ens2f0np0":
+			leading = &ts2phc.ifaces[i]
+		case "ens3f0np0":
+			follower = &ts2phc.ifaces[i]
+		}
+	}
+	require.NotNil(t, leading, "leading NIC missing from ts2phc ifaces")
+	require.NotNil(t, follower, "follower NIC missing from ts2phc ifaces")
+	assert.Equal(t, event.PTP4l, leading.Source,
+		"leading NIC's DPLL must depend on ptp4l so it is treated as the leading source and can hold over")
+	assert.Equal(t, event.PPS, follower.Source, "follower NIC keeps the 1PPS source")
 }
 
 func TestTBC_Ts2phcWithPhc2sysUnlocksThroughProcessManager(t *testing.T) {

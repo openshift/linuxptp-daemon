@@ -766,6 +766,8 @@ func (dn *Daemon) cleanUpRetiredProfile(done chan<- struct{}) {
 	pm.clockMgr.RemoveAllClocks()
 	pm.stopAllProcesses()
 	pm.drainEvents()
+	// Retired processes must finish before their metric series are cleared.
+	resetMetrics()
 	// Join a sync-status writer admitted before applying was set.
 	dn.syncStatusMu.Lock()
 	pm.process = nil
@@ -828,10 +830,6 @@ func (dn *Daemon) applyNodePTPProfiles() (applyErr error) {
 	// by RenderPtp4lConf (and getInterfacesFromHardwareConfig) below before
 	// any event processing restarts.
 	alias.ClearAliases()
-
-	// Drop stale openshift_ptp_threshold series; each profile re-sets its own
-	// in applyNodePtpProfile below, so removed profiles do not linger.
-	Threshold.Reset()
 
 	// Reset the offset-resolution maps. They are keyed by ptp4l config name,
 	// which restarts at ptp4l.0.config on every apply, so without this a new

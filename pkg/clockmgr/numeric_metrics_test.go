@@ -81,3 +81,23 @@ func TestGNSSAndNMEAMetrics(t *testing.T) {
 	cm.updateMetrics(ev)
 	requireGaugeValue(t, cm.registeredGauges["nmea_status"], labels, 0)
 }
+
+func TestRemoveAllClocksClearsDynamicMetricsWithoutRegisteredClock(t *testing.T) {
+	cm := newNumericMetricManager(t)
+	ev := event.Event{Source: event.DPLL, CfgName: "removed.config", IFace: "old-port",
+		Data: &event.DPLLData{PPSStatus: 1}}
+	labels := prometheus.Labels{fromLabel: "dpll", processLabel: "dpll", nodeLabel: "testnode", ifaceLabel: "old-port"}
+	cm.updateMetrics(ev)
+	gauge := cm.registeredGauges["pps_status"]
+	requireGaugeValue(t, gauge, labels, 1)
+	uncached := prometheus.Labels{fromLabel: "dpll", processLabel: "dpll", nodeLabel: "testnode", ifaceLabel: "uncached-port"}
+	gauge.With(uncached).Set(2)
+
+	cm.RemoveAllClocks()
+	require.False(t, gauge.Delete(labels), "orphaned dynamic series must be removed")
+	require.False(t, gauge.Delete(uncached), "uncached dynamic series must be removed")
+	require.Empty(t, cm.metricCache)
+
+	cm.updateMetrics(ev)
+	requireGaugeValue(t, gauge, labels, 1)
+}

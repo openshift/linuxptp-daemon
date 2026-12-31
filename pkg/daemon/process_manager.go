@@ -115,7 +115,7 @@ func (pm *ProcessManager) StartProcesses(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return
 		}
-		// Expose zero for new series without resetting counts from earlier applies.
+		// Expose zero for new series before the process starts.
 		processRestartCounter(p.Name(), p.ConfigName())
 		if st := p.State(); st != process.Created && st != process.Stopped {
 			return

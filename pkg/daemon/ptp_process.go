@@ -894,6 +894,15 @@ func (p *ptpProcess) renderPtp4lConf(env ptpProcessEnv, output *Ptp4lConf, opts 
 	output.ExtendGlobalSection(*env.nodeProfile.Name, p.messageTag, p.socketPath, p.name)
 	p.addMonitorFlags(output, opts)
 	configOutput, ifaces := output.RenderPtp4lConf()
+	// The leading NIC of a T-BC chain is disciplined by PTP, not by the
+	// follower 1PPS: its ts2phc section is ts2phc.master 0 like a follower's.
+	// Mark it as PTP4l so the DPLL monitor treats it as the leading source
+	// (hasLeadingSource) and runs holdover instead of forcing FREERUN.
+	for i := range ifaces {
+		if len(env.upstreamPorts) > 0 && env.leadingNic == ifaces[i].Name {
+			ifaces[i].Source = event.PTP4l
+		}
+	}
 	p.ifaces = ifaces
 	if p.name == event.Ts2PhcProcessName {
 		p.resetPollCycle()
@@ -932,11 +941,6 @@ func NewPtp4lProcess(env ptpProcessEnv) (*ptpProcess, error) {
 	}
 	if err = p.renderPtp4lConf(env, output, opts); err != nil {
 		return nil, err
-	}
-	for i := range p.ifaces {
-		if len(env.upstreamPorts) > 0 && env.leadingNic == p.ifaces[i].Name {
-			p.ifaces[i].Source = event.PTP4l
-		}
 	}
 	p.cmd = buildCmd(buildPtpCmdLine(event.Ptp4lProcessName, p.configPath, opts, env.nodeProfile))
 	p.tBCAttributes = tBCProcessAttributes{

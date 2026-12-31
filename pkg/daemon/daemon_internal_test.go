@@ -1927,6 +1927,94 @@ func TestDeleteMetrics_CleansPhc2sysProcessSeries(t *testing.T) {
 	}
 }
 
+func TestApplyProfilesClearsAllMetrics(t *testing.T) {
+	ct := NewCondiitonsTester(t, event.GM)
+	dn := NewDaemonForTests(&ReadyTracker{}, ct.pm)
+	t.Cleanup(dn.cancel)
+	dn.ptpUpdate = &LinuxPTPConfUpdate{NodeProfiles: []ptpv1.PtpProfile{{
+		Name: stringPointer("gm"), Ptp4lOpts: stringPointer(""), PtpSettings: map[string]string{"clockType": TGM},
+	}}}
+	dn.hwconfigs = &[]ptpv1.HwConfig{}
+	dn.refreshNodePtpDevice = new(bool)
+	dn.interfaceResolver = network.NewInterfaceResolverWithInterfaces(nil)
+
+	const node = "old-metric-node"
+	series := []struct {
+		name   string
+		metric prometheus.Collector
+		labels []string
+	}{
+		{"offset", Offset, []string{"master", "ptp4l", node, "old"}},
+		{"max offset", MaxOffset, []string{"master", "ptp4l", node, "old"}},
+		{"frequency", FrequencyAdjustment, []string{"master", "ptp4l", node, "old"}},
+		{"delay", Delay, []string{"master", "ptp4l", node, "old"}},
+		{"clock state", ClockState, []string{"ptp4l", node, "old"}},
+		{"clock class", ClockClassMetrics, []string{"ptp4l", node, "ptp4l.99.config"}},
+		{"interface role", InterfaceRole, []string{"ptp4l", node, "old"}},
+		{"process status", ProcessStatus, []string{"pmc", node, "ptp4l.99.config"}},
+		{"restart count", ProcessRestartCount, []string{"pmc", node, "ptp4l.99.config"}},
+		{"HA", PTPHAMetrics, []string{"phc2sys", node, "old"}},
+		{"SyncE clock", SynceClockQL, []string{"synce4l", node, "old", "1", "old", "old"}},
+		{"SyncE QL", SynceQLInfo, []string{"synce4l", node, "old", "1", "old", "old", "SSM"}},
+		{"threshold", Threshold, []string{thresholdHoldoverTimeout, node, "old"}},
+	}
+	for _, s := range series {
+		switch metric := s.metric.(type) {
+		case *prometheus.GaugeVec:
+			metric.WithLabelValues(s.labels...).Set(1)
+			t.Cleanup(func() { metric.DeleteLabelValues(s.labels...) })
+		case *prometheus.CounterVec:
+			metric.WithLabelValues(s.labels...).Inc()
+			t.Cleanup(func() { metric.DeleteLabelValues(s.labels...) })
+		}
+	}
+
+	require.NoError(t, dn.applyNodePTPProfiles())
+	for _, s := range series {
+		switch metric := s.metric.(type) {
+		case *prometheus.GaugeVec:
+			assert.False(t, metric.DeleteLabelValues(s.labels...), s.name)
+		case *prometheus.CounterVec:
+			assert.False(t, metric.DeleteLabelValues(s.labels...), s.name)
+		}
+	}
+	assert.Equal(t, float64(5), testutil.ToFloat64(Threshold.WithLabelValues(thresholdHoldoverTimeout, NodeName, "gm")))
+
+	dn.ptpUpdate.NodeProfiles = append(dn.ptpUpdate.NodeProfiles, ptpv1.PtpProfile{
+		Name: stringPointer("slave"), Ptp4lOpts: stringPointer(""), Ptp4lConf: stringPointer("[global]\nslaveOnly 1\n[slave-port]\n"),
+	})
+	require.NoError(t, dn.applyNodePTPProfiles())
+	assert.Equal(t, float64(5), testutil.ToFloat64(Threshold.WithLabelValues(thresholdHoldoverTimeout, NodeName, "slave")))
+	UpdateProcessStatusMetrics(event.Ptp4lProcessName, "ptp4l.0.config", PtpProcessUp)
+	UpdateProcessStatusMetrics(event.PMCProcessName, "ptp4l.1.config", PtpProcessUp)
+	dn.ptpUpdate.NodeProfiles = dn.ptpUpdate.NodeProfiles[:1]
+	require.NoError(t, dn.applyNodePTPProfiles())
+	assert.False(t, ProcessStatus.DeleteLabelValues(event.Ptp4lProcessName, NodeName, "ptp4l.0.config"))
+	assert.False(t, ProcessStatus.DeleteLabelValues(event.PMCProcessName, NodeName, "ptp4l.1.config"))
+	assert.False(t, Threshold.DeleteLabelValues(thresholdHoldoverTimeout, NodeName, "slave"))
+	assert.Equal(t, float64(5), testutil.ToFloat64(Threshold.WithLabelValues(thresholdHoldoverTimeout, NodeName, "gm")))
+
+	UpdateProcessStatusMetrics(event.Ptp4lProcessName, "ptp4l.0.config", PtpProcessUp)
+	processRestartCounter(event.Ptp4lProcessName, "ptp4l.0.config").Inc()
+	require.NoError(t, dn.applyNodePTPProfiles())
+	assert.False(t, ProcessStatus.DeleteLabelValues(event.Ptp4lProcessName, NodeName, "ptp4l.0.config"))
+	assert.False(t, ProcessRestartCount.DeleteLabelValues(event.Ptp4lProcessName, NodeName, "ptp4l.0.config"))
+	assert.Equal(t, float64(5), testutil.ToFloat64(Threshold.WithLabelValues(thresholdHoldoverTimeout, NodeName, "gm")))
+
+	UpdateProcessStatusMetrics(event.Ptp4lProcessName, "ptp4l.0.config", PtpProcessUp)
+	assert.Equal(t, float64(1), testutil.ToFloat64(ProcessStatus.WithLabelValues(event.Ptp4lProcessName, NodeName, "ptp4l.0.config")))
+	dn.ptpUpdate.NodeProfiles = nil
+	require.NoError(t, dn.applyNodePTPProfiles())
+	assert.False(t, Threshold.DeleteLabelValues(thresholdHoldoverTimeout, NodeName, "gm"))
+	assert.False(t, ProcessStatus.DeleteLabelValues(event.Ptp4lProcessName, NodeName, "ptp4l.0.config"))
+
+	dn.ptpUpdate.NodeProfiles = []ptpv1.PtpProfile{{
+		Name: stringPointer("broken"), Ptp4lConf: stringPointer("[invalid"),
+	}}
+	require.ErrorContains(t, dn.applyNodePTPProfiles(), "Section missing closing")
+	assert.False(t, Threshold.DeleteLabelValues(thresholdHoldoverTimeout, NodeName, "broken"))
+}
+
 func TestGetPTPThreshold(t *testing.T) {
 	profileName := "test-profile"
 

@@ -70,6 +70,7 @@ const (
 	thresholdSysSamples                = "SysOffsetSamples"
 	thresholdInSync                    = "inSyncConditionThreshold"
 	thresholdInSyncTimes               = "inSyncConditionTimes"
+	thresholdHoldoverTimeout           = "HoldOverTimeout"
 )
 
 type ptpPortRole int
@@ -179,7 +180,7 @@ var (
 			Namespace: PTPNamespace,
 			Subsystem: PTPSubsystem,
 			Name:      "process_restart_count",
-			Help:      "Successful process restarts after unexpected exits, cumulative since daemon start",
+			Help:      "Successful process restarts after unexpected exits since the last profile apply",
 		}, []string{"process", "node", "config"})
 
 	// PTPHAMetrics metrics to show current ha profiles
@@ -222,23 +223,22 @@ var (
 		}, []string{thresholdMetric, "node", "profile"})
 )
 
+var ptpMetrics = []interface {
+	prometheus.Collector
+	Reset()
+}{
+	Offset, MaxOffset, FrequencyAdjustment, Delay, InterfaceRole, ClockState,
+	ProcessStatus, ProcessRestartCount, ClockClassMetrics, PTPHAMetrics,
+	SynceQLInfo, SynceClockQL, Threshold,
+}
+
 var registerMetrics sync.Once
 
 func RegisterMetrics(nodeName string) {
 	registerMetrics.Do(func() {
-		prometheus.MustRegister(Offset)
-		prometheus.MustRegister(MaxOffset)
-		prometheus.MustRegister(FrequencyAdjustment)
-		prometheus.MustRegister(Delay)
-		prometheus.MustRegister(InterfaceRole)
-		prometheus.MustRegister(ClockState)
-		prometheus.MustRegister(ProcessStatus)
-		prometheus.MustRegister(ProcessRestartCount)
-		prometheus.MustRegister(ClockClassMetrics)
-		prometheus.MustRegister(PTPHAMetrics)
-		prometheus.MustRegister(SynceQLInfo)
-		prometheus.MustRegister(SynceClockQL)
-		prometheus.MustRegister(Threshold)
+		for _, metric := range ptpMetrics {
+			prometheus.MustRegister(metric)
+		}
 
 		// Including these stats kills performance when Prometheus polls with multiple targets
 		prometheus.Unregister(collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
@@ -247,6 +247,12 @@ func RegisterMetrics(nodeName string) {
 		NodeName = nodeName
 	})
 
+}
+
+func resetMetrics() {
+	for _, metric := range ptpMetrics {
+		metric.Reset()
+	}
 }
 
 // updatePTPThresholdMetrics starts the profile's read-back on every apply. Actual
@@ -274,9 +280,9 @@ func updateProfileThresholdMetrics(gauge *prometheus.GaugeVec, node string, node
 		return
 	}
 	for name, value := range map[string]int64{
-		"MaxOffsetThreshold": th.MaxOffsetThreshold,
-		"MinOffsetThreshold": th.MinOffsetThreshold,
-		"HoldOverTimeout":    th.HoldOverTimeout,
+		"MaxOffsetThreshold":     th.MaxOffsetThreshold,
+		"MinOffsetThreshold":     th.MinOffsetThreshold,
+		thresholdHoldoverTimeout: th.HoldOverTimeout,
 	} {
 		gauge.With(prometheus.Labels{thresholdMetric: name, "node": node, "profile": profile}).Set(float64(value))
 	}

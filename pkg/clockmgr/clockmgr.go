@@ -329,8 +329,14 @@ func (m *ClockManager) RemoveAllClocks() {
 	}
 	m.osClock.Reset()
 
-	for cfgName := range m.clocks {
-		m.unregisterMetrics(cfgName, "")
+	for _, entry := range m.metricCache {
+		if entry.gauge != nil {
+			entry.gauge.Delete(entry.labels)
+		}
+	}
+	clear(m.metricCache)
+	for _, gauge := range m.registeredGauges {
+		gauge.Reset()
 	}
 	m.clocks = map[string]clock.Clock{}
 	m.osClockConfigs = make(map[string]struct{})
